@@ -14,9 +14,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "StockSage Dashboard",
+  title: "StockSage",
   description:
-    "AI-assisted stock analysis, forecasting, and trade planning dashboard.",
+    "Stock prices, signals and trade planning.",
 };
 
 export default function RootLayout({

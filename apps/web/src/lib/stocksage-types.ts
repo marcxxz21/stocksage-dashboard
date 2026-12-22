@@ -39,6 +39,8 @@ export type StockSageAnalysis = {
     changePct: number;
   };
   signal: {
+    /** "model" is the trained model in services/api; "rules" is the built-in Yahoo fallback. */
+    method: "model" | "rules";
     trend: "bullish" | "bearish";
     confidence: number;
     probability: number;
@@ -57,6 +59,7 @@ export type StockSageAnalysis = {
     potentialLoss: number;
     maTrend: "bullish" | "bearish";
   };
+  /** Null without the trained model: the Yahoo fallback has no real forecast to offer. */
   forecast: {
     horizonDays: number;
     label: string;
@@ -66,7 +69,7 @@ export type StockSageAnalysis = {
     expectedReturnPct: number;
     validationMape: number;
     path: ForecastPoint[];
-  };
+  } | null;
   chart: ChartPoint[];
   profile: {
     name: string;
@@ -98,6 +101,19 @@ export type StockSageAnalysis = {
   }>;
   disclaimer: string;
 };
+
+export type WatchlistQuote = {
+  ticker: string;
+  name: string;
+  price: number;
+  changePct: number;
+  /** Percent change over each period. Null when the stock hasn't traded that long. */
+  returns: Record<ReturnPeriod, number | null>;
+  /** About a month of daily closes, oldest first. */
+  trend: number[];
+};
+
+export type ReturnPeriod = "1W" | "1M" | "3M" | "6M" | "1Y";
 
 export type ApiError = {
   error: string;
