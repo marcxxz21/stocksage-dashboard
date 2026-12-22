@@ -1,82 +1,39 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
-import {
-  Activity,
-  AlertTriangle,
-  ArrowDownRight,
-  ArrowUpRight,
-  Bell,
-  BookmarkPlus,
-  Building2,
-  CalendarDays,
-  CheckCircle2,
-  ChevronRight,
-  Gauge,
-  Globe,
-  Info,
-  LayoutDashboard,
-  LineChart,
-  Loader2,
-  Menu,
-  Newspaper,
-  RefreshCcw,
-  Search,
-  Settings,
-  Shield,
-  SlidersHorizontal,
-  Sparkles,
-  Star,
-  Terminal,
-  Trash2,
-  TrendingUp,
-  WalletCards,
-  XCircle,
-} from "lucide-react";
+import { FormEvent, MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { Bell, Loader2, RefreshCw, Search, Settings, Star } from "lucide-react";
 
-import { createMockAnalysis, mockAnalysis } from "@/lib/mock-analysis";
-import type {
-  AnalyzeRequest,
-  ChartPoint,
-  ForecastPoint,
-  StockSageAnalysis,
-  Timeframe,
-  Tone,
-} from "@/lib/stocksage-types";
-import { cn } from "@/lib/utils";
-import { Badge } from "@/components/ui/badge";
+import { Logo } from "@/components/logo";
+import { BENCHMARK, indexSymbols, MarketStrip } from "@/components/market-strip";
+import { Company, Forecast, News, Notice, Overview, type Plan } from "@/components/stock-views";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Separator } from "@/components/ui/separator";
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Slider } from "@/components/ui/slider";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { type Quotes, WatchlistPage, WatchlistRail } from "@/components/watchlist";
+import { compactNumber, currency, dateTime, normalizeTicker, percent, signedCurrency, toneText } from "@/lib/format";
+import type { AnalyzeRequest, StockSageAnalysis, Timeframe, WatchlistQuote } from "@/lib/stocksage-types";
+import { cn } from "@/lib/utils";
 
 const STORAGE_KEY = "stocksage:v1";
+const MAX_WATCHLIST = 12;
+/** A daily move this large, in percent, shows up under the bell. */
+const BIG_MOVE = 2;
 
-const quickTickers = ["NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "SPY", "QQQ"];
-
-const navItems = [
-  { id: "overview", label: "Overview", icon: LayoutDashboard },
-  { id: "forecast", label: "Forecast", icon: LineChart },
-  { id: "watchlist", label: "Watchlist", icon: Star },
-  { id: "news", label: "Market News", icon: Newspaper },
-  { id: "profile", label: "Company Profile", icon: Building2 },
-  { id: "settings", label: "Settings", icon: Settings },
+const stockViews = [
+  { id: "overview", label: "Overview" },
+  { id: "forecast", label: "Forecast" },
+  { id: "news", label: "News" },
+  { id: "profile", label: "Company" },
 ] as const;
 
-type SectionId = (typeof navItems)[number]["id"];
+type ViewId = (typeof stockViews)[number]["id"] | "watchlist" | "settings";
+const viewIds: readonly string[] = [...stockViews.map((view) => view.id), "watchlist", "settings"];
 
-type PersistedState = {
+type AnalysisError = { title: string; message: string };
+
+type PersistedState = Plan & {
   displayName: string;
-  ticker: string;
-  capital: number;
-  targetPct: number;
-  lossPct: number;
   timeframe: Timeframe;
   watchlist: string[];
   recent: string[];
@@ -84,1840 +41,570 @@ type PersistedState = {
 
 const defaults: PersistedState = {
   displayName: "",
-  ticker: "NVDA",
   capital: 1000,
   targetPct: 15,
   lossPct: 5,
   timeframe: "1m",
   watchlist: ["NVDA", "AAPL", "MSFT", "SPY"],
-  recent: ["NVDA"],
+  recent: [],
 };
+const DEFAULT_TICKER = "NVDA";
 
-function currency(value: number | null | undefined, compact = false) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return "N/A";
-  }
-
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    notation: compact ? "compact" : "standard",
-    maximumFractionDigits: compact ? 2 : 2,
-  }).format(value);
-}
-
-function percent(value: number | null | undefined, digits = 1) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return "N/A";
-  }
-
-  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}%`;
-}
-
-function ratio(value: number | null | undefined) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return "N/A";
-  }
-  return `1:${value.toFixed(2)}`;
-}
-
-function formattedDate(value: string | number | null | undefined) {
-  if (!value) {
-    return "Recently";
-  }
-  const date = typeof value === "number" ? new Date(value * 1000) : new Date(value);
-  if (Number.isNaN(date.valueOf())) {
-    return "Recently";
-  }
-  return new Intl.DateTimeFormat("en", {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(date);
-}
-
-function toneClasses(tone: Tone | "neutral") {
-  if (tone === "positive") {
-    return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
-  }
-  if (tone === "warning") {
-    return "border-amber-500/30 bg-amber-500/10 text-amber-300";
-  }
-  if (tone === "negative") {
-    return "border-rose-500/30 bg-rose-500/10 text-rose-300";
-  }
-  return "border-zinc-700 bg-zinc-900 text-zinc-300";
-}
-
-function normalizeTicker(value: string) {
-  return value.trim().toUpperCase().replace(/\s+/g, "");
-}
-
-function initialsForName(name: string) {
-  const clean = name.trim();
-
-  if (!clean) {
-    return "SS";
-  }
-
-  const parts = clean.split(/\s+/).filter(Boolean);
-  if (parts.length === 1) {
-    return parts[0].slice(0, 2).toUpperCase();
-  }
-
-  return `${parts[0][0] ?? ""}${parts[parts.length - 1][0] ?? ""}`.toUpperCase();
-}
-
-function firstName(name: string) {
-  return name.trim().split(/\s+/)[0] || "Analyst";
-}
-
-function latestChartTrend(analysis: StockSageAnalysis) {
-  const latest = analysis.chart.at(-1);
-  const previous = analysis.chart.at(-2);
-
-  if (!latest || !previous || previous.close === 0) {
-    return null;
-  }
-
-  const change = latest.close - previous.close;
+function readLocation() {
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("view") ?? "";
   return {
-    latest: latest.close,
-    previous: previous.close,
-    change,
-    changePct: (change / previous.close) * 100,
-    direction: change >= 0 ? "up" : "down",
+    ticker: normalizeTicker(params.get("ticker") ?? ""),
+    view: (viewIds.includes(view) ? view : "overview") as ViewId,
   };
 }
 
+function hrefFor(view: ViewId, ticker: string | null) {
+  const params = new URLSearchParams();
+  if (ticker) {
+    params.set("ticker", ticker);
+  }
+  if (view !== "overview") {
+    params.set("view", view);
+  }
+  return `/?${params}`;
+}
+
 export function StockSageDashboard() {
-  const [active, setActive] = useState<SectionId>("overview");
+  const [view, setView] = useState<ViewId>("overview");
   const [displayName, setDisplayName] = useState(defaults.displayName);
-  const [draftName, setDraftName] = useState(defaults.displayName);
-  const [ticker, setTicker] = useState(defaults.ticker);
-  const [capital, setCapital] = useState(defaults.capital);
-  const [targetPct, setTargetPct] = useState(defaults.targetPct);
-  const [lossPct, setLossPct] = useState(defaults.lossPct);
+  const [plan, setPlan] = useState<Plan>({ capital: defaults.capital, targetPct: defaults.targetPct, lossPct: defaults.lossPct });
   const [timeframe, setTimeframe] = useState<Timeframe>(defaults.timeframe);
   const [watchlist, setWatchlist] = useState(defaults.watchlist);
   const [recent, setRecent] = useState(defaults.recent);
-  const [analysis, setAnalysis] = useState<StockSageAnalysis>(mockAnalysis);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [source, setSource] = useState<"demo" | "live">("demo");
+  const [quotes, setQuotes] = useState<Quotes>({});
+  const [analysis, setAnalysis] = useState<StockSageAnalysis | null>(null);
+  const [pendingTicker, setPendingTicker] = useState<string | null>(DEFAULT_TICKER);
+  const [error, setError] = useState<AnalysisError | null>(null);
   const [hydrated, setHydrated] = useState(false);
-  const [showNamePrompt, setShowNamePrompt] = useState(false);
+  const latestRequest = useRef({ id: 0, ticker: "" });
+
+  const runAnalysis = useCallback(async (ticker: string, horizon: Timeframe) => {
+    const id = latestRequest.current.id + 1;
+    latestRequest.current = { id, ticker };
+    setPendingTicker(ticker);
+    setError(null);
+
+    // The plan is worked out in the browser, so the API only needs valid placeholders for it.
+    const request: AnalyzeRequest = {
+      ticker,
+      timeframe: horizon,
+      capital: defaults.capital,
+      targetPct: defaults.targetPct,
+      lossPct: defaults.lossPct,
+    };
+    let result: StockSageAnalysis | null = null;
+    let failure: AnalysisError | null = null;
+    try {
+      const response = await fetch("/api/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      });
+      const payload = await response.json();
+      if (response.ok) {
+        result = payload as StockSageAnalysis;
+      } else {
+        failure =
+          response.status === 404
+            ? { title: `No stock found for ${ticker}`, message: "Check the ticker symbol and try again." }
+            : {
+                title: `Couldn't load ${ticker}`,
+                message: typeof payload.error === "string" ? payload.error : "Something went wrong. Try again.",
+              };
+      }
+    } catch {
+      failure = { title: `Couldn't load ${ticker}`, message: "Check your connection and try again." };
+    }
+
+    // A newer request has started, so this answer is out of date.
+    if (id !== latestRequest.current.id) {
+      return;
+    }
+    if (result) {
+      setAnalysis(result);
+      setRecent((items) => [ticker, ...items.filter((item) => item !== ticker)].slice(0, 6));
+    }
+    setError(failure);
+    setPendingTicker(null);
+  }, []);
+
+  const loadQuotes = useCallback(async (symbols: string) => {
+    if (!symbols) {
+      return;
+    }
+    try {
+      const response = await fetch(`/api/quotes?symbols=${encodeURIComponent(symbols)}`);
+      const payload = (await response.json()) as { quotes: WatchlistQuote[] };
+      setQuotes((known) => ({ ...known, ...Object.fromEntries(payload.quotes.map((quote) => [quote.ticker, quote])) }));
+    } catch {
+      // The list still works without prices; the next refresh tries again.
+    }
+  }, []);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
+      const location = readLocation();
+      let saved: Partial<PersistedState> = {};
       try {
-        const stored = window.localStorage.getItem(STORAGE_KEY);
-        if (!stored) {
-          setShowNamePrompt(true);
-          return;
-        }
-        const parsed = JSON.parse(stored) as Partial<PersistedState>;
-        const savedName = parsed.displayName || defaults.displayName;
-        setDisplayName(savedName);
-        setDraftName(savedName);
-        setShowNamePrompt(!savedName);
-        setTicker(parsed.ticker || defaults.ticker);
-        setCapital(parsed.capital || defaults.capital);
-        setTargetPct(parsed.targetPct || defaults.targetPct);
-        setLossPct(parsed.lossPct || defaults.lossPct);
-        setTimeframe(parsed.timeframe || defaults.timeframe);
-        setWatchlist(parsed.watchlist?.length ? parsed.watchlist : defaults.watchlist);
-        setRecent(parsed.recent?.length ? parsed.recent : defaults.recent);
+        saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "{}") as Partial<PersistedState>;
       } catch {
         window.localStorage.removeItem(STORAGE_KEY);
-        setShowNamePrompt(true);
-      } finally {
-        setHydrated(true);
       }
+      const horizon = saved.timeframe ?? defaults.timeframe;
+      setView(location.view);
+      setDisplayName(saved.displayName ?? defaults.displayName);
+      setPlan({
+        capital: saved.capital || defaults.capital,
+        targetPct: saved.targetPct || defaults.targetPct,
+        lossPct: saved.lossPct || defaults.lossPct,
+      });
+      setTimeframe(horizon);
+      setWatchlist(saved.watchlist ?? defaults.watchlist);
+      setRecent(saved.recent ?? defaults.recent);
+      setHydrated(true);
+      void runAnalysis(location.ticker || saved.recent?.[0] || DEFAULT_TICKER, horizon);
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, []);
+  }, [runAnalysis]);
 
+  useEffect(() => {
+    if (hydrated) {
+      const payload: PersistedState = { displayName, ...plan, timeframe, watchlist, recent };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    }
+  }, [displayName, hydrated, plan, recent, timeframe, watchlist]);
+
+  const quoteSymbols = [...new Set([...indexSymbols, ...watchlist, ...(analysis ? [analysis.ticker] : [])])].join(",");
   useEffect(() => {
     if (!hydrated) {
       return;
     }
-    const payload: PersistedState = {
-      displayName,
-      ticker,
-      capital,
-      targetPct,
-      lossPct,
-      timeframe,
-      watchlist,
-      recent,
-    };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-  }, [capital, displayName, hydrated, lossPct, recent, targetPct, ticker, timeframe, watchlist]);
+    const frame = window.requestAnimationFrame(() => void loadQuotes(quoteSymbols));
+    return () => window.cancelAnimationFrame(frame);
+  }, [hydrated, loadQuotes, quoteSymbols]);
 
-  const requestPayload: AnalyzeRequest = useMemo(
-    () => ({
-      ticker: normalizeTicker(ticker || analysis.ticker),
-      capital,
-      targetPct,
-      lossPct,
-      timeframe,
-    }),
-    [analysis.ticker, capital, lossPct, targetPct, ticker, timeframe],
-  );
-
-  async function analyze(event?: FormEvent<HTMLFormElement>) {
-    event?.preventDefault();
-    setLoading(true);
-    setError(null);
-    const optimisticAnalysis = createMockAnalysis(requestPayload.ticker, requestPayload.timeframe);
-    setAnalysis(optimisticAnalysis);
-    setSource("demo");
-
-    try {
-      const response = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestPayload),
-      });
-      const payload = await response.json();
-
-      if (!response.ok) {
-        throw new Error(payload.error || "StockSage analysis failed.");
+  useEffect(() => {
+    function followHistory() {
+      const location = readLocation();
+      setView(location.view);
+      if (location.ticker && location.ticker !== latestRequest.current.ticker) {
+        void runAnalysis(location.ticker, timeframe);
       }
-
-      setAnalysis(payload as StockSageAnalysis);
-      setSource("live");
-      setRecent((items) => [requestPayload.ticker, ...items.filter((item) => item !== requestPayload.ticker)].slice(0, 6));
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "StockSage analysis failed.");
-      setAnalysis(optimisticAnalysis);
-      setSource("demo");
-    } finally {
-      setLoading(false);
     }
-  }
+    window.addEventListener("popstate", followHistory);
+    return () => window.removeEventListener("popstate", followHistory);
+  }, [runAnalysis, timeframe]);
 
-  function addToWatchlist(symbol = analysis.ticker) {
-    const normalized = normalizeTicker(symbol);
-    if (!normalized) {
-      return;
-    }
-    setWatchlist((items) => [normalized, ...items.filter((item) => item !== normalized)].slice(0, 12));
-  }
+  const loading = pendingTicker !== null;
+  // Refreshing the same ticker keeps its numbers up; switching tickers never shows the old ones.
+  const shown = analysis && (pendingTicker === null || pendingTicker === analysis.ticker) ? analysis : null;
+  const currentTicker = pendingTicker ?? analysis?.ticker ?? null;
+  const isStockView = view !== "watchlist" && view !== "settings";
+  const watched = shown !== null && watchlist.includes(shown.ticker);
 
-  function removeFromWatchlist(symbol: string) {
-    setWatchlist((items) => items.filter((item) => item !== symbol));
+  function openView(next: ViewId, ticker = currentTicker) {
+    window.history.pushState(null, "", hrefFor(next, ticker));
+    setView(next);
+    window.scrollTo(0, 0);
   }
 
   function chooseTicker(symbol: string) {
-    const normalized = normalizeTicker(symbol);
-    if (!normalized) {
-      setError("Enter a stock ticker symbol first.");
-      return;
-    }
-    const previousTicker = ticker;
-    const previousAnalysis = analysis;
-    const previousSource = source;
-    setTicker(normalized);
-    setAnalysis(createMockAnalysis(normalized, timeframe));
-    setSource("demo");
-    setError(null);
-    setActive("overview");
-    window.requestAnimationFrame(() => {
-      void analyzeTicker(normalized, {
-        previousAnalysis,
-        previousSource,
-        previousTicker,
-      });
-    });
-  }
-
-  async function analyzeTicker(
-    symbol: string,
-    rollback?: {
-      previousAnalysis: StockSageAnalysis;
-      previousSource: "demo" | "live";
-      previousTicker: string;
-    },
-  ) {
-    const normalized = normalizeTicker(symbol);
-    const payload: AnalyzeRequest = {
-      ticker: normalized,
-      capital,
-      targetPct,
-      lossPct,
-      timeframe,
-    };
-    setLoading(true);
-    setError(null);
-
-    try {
-      const response = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.error || "StockSage analysis failed.");
-      }
-
-      setAnalysis(result as StockSageAnalysis);
-      setSource("live");
-      setRecent((items) => [normalized, ...items.filter((item) => item !== normalized)].slice(0, 6));
-    } catch (caught) {
-      if (rollback) {
-        setTicker(rollback.previousTicker);
-        setAnalysis(rollback.previousAnalysis);
-        setSource(rollback.previousSource);
-      }
-      const message = caught instanceof Error ? caught.message : "StockSage analysis failed.";
-      setError(
-        message.toLowerCase().includes("yahoo") ||
-          message.toLowerCase().includes("ticker") ||
-          message.toLowerCase().includes("history") ||
-          message.toLowerCase().includes("chart")
-          ? `${normalized} is not a valid ticker or has no live Yahoo Finance data. Check the symbol and try again.`
-          : message,
-      );
-      if (!rollback) {
-        setSource("demo");
-      }
-    } finally {
-      setLoading(false);
+    const ticker = normalizeTicker(symbol);
+    if (ticker) {
+      openView(isStockView ? view : "overview", ticker);
+      void runAnalysis(ticker, timeframe);
     }
   }
 
-  function saveDisplayName(event?: FormEvent<HTMLFormElement>) {
-    event?.preventDefault();
-    const clean = draftName.trim();
-    if (!clean) {
-      return;
-    }
-    setDisplayName(clean);
-    setDraftName(clean);
-    setShowNamePrompt(false);
+  function toggleWatched(ticker: string) {
+    setWatchlist((items) =>
+      items.includes(ticker) ? items.filter((item) => item !== ticker) : [ticker, ...items].slice(0, MAX_WATCHLIST),
+    );
   }
-
-  function resetDisplayName() {
-    setDisplayName("");
-    setDraftName("");
-    setShowNamePrompt(true);
-  }
-
-  const positiveMove = analysis.quote.changePct >= 0;
-  const userInitials = initialsForName(displayName);
 
   return (
-    <div className="min-h-screen bg-background text-foreground" data-testid="stock-dashboard">
-      <Sidebar active={active} onNavigate={setActive} />
+    <div className="min-h-dvh" data-testid="stock-dashboard">
+      <TopBar
+        view={view}
+        quotes={quotes}
+        currentTicker={currentTicker}
+        displayName={displayName}
+        bigMoves={watchlist.flatMap((ticker) => (Math.abs(quotes[ticker]?.changePct ?? 0) >= BIG_MOVE ? [quotes[ticker]] : []))}
+        onOpenView={openView}
+        onChooseTicker={chooseTicker}
+      />
 
-      <div className="lg:pl-64">
-        <TopBar
-          active={active}
-          source={source}
-          analysis={analysis}
-          displayName={displayName}
-          initials={userInitials}
-          onNavigate={setActive}
-          onChooseTicker={chooseTicker}
+      <div className="lg:grid lg:grid-cols-[17rem_minmax(0,1fr)]">
+        <WatchlistRail
           watchlist={watchlist}
-          onEditName={() => {
-            setDraftName(displayName);
-            setShowNamePrompt(true);
-          }}
+          quotes={quotes}
+          current={isStockView ? currentTicker : null}
+          onChoose={chooseTicker}
+          onEdit={() => openView("watchlist")}
         />
 
-        <main className="mx-auto flex w-full max-w-[1720px] flex-col gap-6 px-4 py-5 sm:px-6 lg:px-8 lg:py-6">
-          <section className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
-            <div className="flex min-w-0 flex-col gap-5">
-              <div className="flex flex-col justify-between gap-4 rounded-lg border border-border bg-card/70 p-4 sm:flex-row sm:items-center">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="truncate text-2xl font-semibold text-foreground sm:text-3xl">
-                      {analysis.profile.name}
-                    </h1>
-                    <Badge className="border-cyan-500/30 bg-cyan-500/10 font-mono text-cyan-300">
-                      {analysis.ticker}
-                    </Badge>
-                    <Badge className={cn("border", toneClasses(analysis.signal.tone))}>
-                      {analysis.signal.recommendation}
-                    </Badge>
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
-                    <span>{analysis.profile.sector}</span>
-                    <span className="h-1 w-1 rounded-full bg-zinc-700" />
-                    <span>Updated {formattedDate(analysis.generatedAt)}</span>
-                    <span className="h-1 w-1 rounded-full bg-zinc-700" />
-                    <span>{source === "live" ? "Live API" : "Demo data"}</span>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        onClick={() => addToWatchlist()}
-                        aria-label="Add ticker to watchlist"
-                      >
-                        <BookmarkPlus className="h-4 w-4" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>Add to watchlist</TooltipContent>
-                  </Tooltip>
-                  <Button type="button" onClick={() => analyze()} disabled={loading}>
-                    {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCcw className="h-4 w-4" />}
-                    Refresh
-                  </Button>
-                </div>
-              </div>
-
-              {error ? <ErrorBanner message={error} /> : null}
-
-              {active === "overview" ? (
-                <OverviewSection
-                  analysis={analysis}
-                  loading={loading}
-                  positiveMove={positiveMove}
-                  capital={capital}
-                />
-              ) : null}
-
-              {active === "forecast" ? <ForecastSection analysis={analysis} loading={loading} /> : null}
-              {active === "watchlist" ? (
-                <WatchlistSection
-                  analysis={analysis}
-                  watchlist={watchlist}
-                  recent={recent}
-                  onChooseTicker={chooseTicker}
-                  onRemove={removeFromWatchlist}
-                  onAdd={addToWatchlist}
-                />
-              ) : null}
-              {active === "news" ? <NewsSection analysis={analysis} /> : null}
-              {active === "profile" ? <ProfileSection analysis={analysis} /> : null}
-              {active === "settings" ? (
-                <SettingsSection
-                  capital={capital}
-                  targetPct={targetPct}
-                  lossPct={lossPct}
-                  timeframe={timeframe}
-                  setCapital={setCapital}
-                  setTargetPct={setTargetPct}
-                  setLossPct={setLossPct}
-                  setTimeframe={setTimeframe}
-                  onAnalyze={() => analyze()}
-                  loading={loading}
-                  displayName={displayName}
-                  draftName={draftName}
-                  setDraftName={setDraftName}
-                  onSaveName={saveDisplayName}
-                  onResetName={resetDisplayName}
-                  watchlist={watchlist}
-                  recent={recent}
-                />
-              ) : null}
+        <main className="w-full min-w-0">
+          {error && isStockView ? (
+            <div role="alert" className="border-b border-border bg-loss/15 px-4 py-3 sm:px-6">
+              <p className="font-medium">{error.title}</p>
+              <p className="mt-0.5 text-sm">{error.message}</p>
             </div>
+          ) : null}
 
-            <ControlRail
-              ticker={ticker}
-              capital={capital}
-              targetPct={targetPct}
-              lossPct={lossPct}
-              timeframe={timeframe}
-              setTicker={setTicker}
-              setCapital={setCapital}
-              setTargetPct={setTargetPct}
-              setLossPct={setLossPct}
-              setTimeframe={setTimeframe}
-              onAnalyze={analyze}
-              loading={loading}
-              onQuickTicker={chooseTicker}
-              onAddWatchlist={addToWatchlist}
-              watchlist={watchlist}
-            />
-          </section>
+          {isStockView && shown ? (
+            <>
+              <StockHeader
+                analysis={shown}
+                watched={watched}
+                loading={loading}
+                onToggleWatched={() => toggleWatched(shown.ticker)}
+                onRefresh={() => {
+                  void runAnalysis(shown.ticker, timeframe);
+                  void loadQuotes(quoteSymbols);
+                }}
+              />
+              <nav aria-label={shown.profile.name} className="flex gap-4 border-b border-border px-4 sm:px-6">
+                {stockViews.map((item) => (
+                  <ViewLink
+                    key={item.id}
+                    view={item.id}
+                    ticker={shown.ticker}
+                    active={view === item.id}
+                    onOpen={openView}
+                    className={cn(
+                      "-mb-px flex min-h-11 items-center border-b-2 border-transparent text-sm text-muted-foreground transition-colors sm:mr-2 lg:min-h-10 hover:text-foreground",
+                      view === item.id && "border-foreground text-foreground",
+                    )}
+                  >
+                    {item.label}
+                  </ViewLink>
+                ))}
+              </nav>
+
+              {view === "overview" ? (
+                <Overview
+                  analysis={shown}
+                  quote={quotes[shown.ticker]}
+                  benchmark={quotes[BENCHMARK]}
+                  newsLink={
+                    <ViewLink view="news" ticker={shown.ticker} active={false} onOpen={openView} className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
+                      All news
+                    </ViewLink>
+                  }
+                  plan={plan}
+                  onPlanChange={(change) => setPlan((current) => ({ ...current, ...change }))}
+                  timeframe={timeframe}
+                  onTimeframeChange={(next) => {
+                    setTimeframe(next);
+                    void runAnalysis(shown.ticker, next);
+                  }}
+                />
+              ) : null}
+              {view === "forecast" ? <Forecast analysis={shown} /> : null}
+              {view === "news" ? <News analysis={shown} /> : null}
+              {view === "profile" ? <Company analysis={shown} /> : null}
+            </>
+          ) : null}
+
+          {isStockView && !shown && loading ? <StockLoading ticker={pendingTicker} /> : null}
+          {isStockView && !shown && !loading ? (
+            <Notice title="No stock open">Search for a ticker above, or pick one from your watchlist.</Notice>
+          ) : null}
+
+          {view === "watchlist" ? (
+            <WatchlistPage watchlist={watchlist} quotes={quotes} recent={recent} onChoose={chooseTicker} onRemove={toggleWatched} />
+          ) : null}
+          {view === "settings" && hydrated ? <SettingsPage displayName={displayName} onSave={setDisplayName} /> : null}
+
+          <footer className="px-4 py-5 text-xs text-muted-foreground sm:px-6">
+            Daily prices from Yahoo Finance. For research only, not financial advice.
+          </footer>
         </main>
       </div>
-
-      {hydrated && showNamePrompt ? (
-        <NamePrompt
-          draftName={draftName}
-          setDraftName={setDraftName}
-          onSave={saveDisplayName}
-          onSkip={() => {
-            setDraftName("");
-            setShowNamePrompt(false);
-          }}
-        />
-      ) : null}
     </div>
   );
 }
 
-function StockSageBrand({ compact = false }: { compact?: boolean }) {
-  return (
-    <div className={cn("flex min-w-0 items-center gap-3", compact && "gap-2")}>
-      <div
-        className={cn(
-          "relative flex shrink-0 items-center justify-center rounded-lg border border-emerald-400/35 bg-emerald-400/10 shadow-[0_0_24px_rgba(16,185,129,0.12)]",
-          compact ? "h-9 w-9" : "h-11 w-11",
-        )}
-      >
-        <svg viewBox="0 0 36 36" className={compact ? "h-6 w-6" : "h-7 w-7"} aria-hidden="true">
-          <path d="M7 23.5 13.2 17l4.5 4.2L28.5 10" fill="none" stroke="#22c55e" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
-          <path d="M25.5 9.5h4v4" fill="none" stroke="#06b6d4" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-          <circle cx="9" cy="25" r="2.4" fill="#06b6d4" />
-          <circle cx="29" cy="9" r="1.7" fill="#a7f3d0" />
-        </svg>
-      </div>
-      <div className="min-w-0">
-        <div className={cn("truncate font-semibold tracking-normal", compact ? "text-base" : "text-lg")}>
-          Stock<span className="text-emerald-300">Sage</span>
-        </div>
-        {!compact ? <div className="truncate text-xs text-muted-foreground">AI market terminal</div> : null}
-      </div>
-    </div>
-  );
-}
+function ViewLink({
+  view,
+  ticker,
+  active,
+  onOpen,
+  ...props
+}: Omit<React.ComponentProps<"a">, "href" | "onClick"> & {
+  view: ViewId;
+  ticker: string | null;
+  active: boolean;
+  onOpen: (view: ViewId) => void;
+}) {
+  function open(event: MouseEvent) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    event.preventDefault();
+    onOpen(view);
+  }
 
-function Sidebar({ active, onNavigate }: { active: SectionId; onNavigate: (id: SectionId) => void }) {
-  return (
-    <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 border-r border-border bg-black/70 backdrop-blur lg:flex lg:flex-col">
-      <div className="flex h-20 items-center border-b border-border px-4">
-        <StockSageBrand />
-      </div>
-
-      <nav className="flex-1 space-y-1 px-3 py-5">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onNavigate(item.id)}
-              className={cn(
-                "flex h-10 w-full items-center gap-3 rounded-md px-3 text-sm text-muted-foreground transition-colors",
-                active === item.id
-                  ? "bg-zinc-900 text-foreground ring-1 ring-emerald-400/20"
-                  : "hover:bg-zinc-900/70 hover:text-foreground",
-              )}
-            >
-              <Icon className={cn("h-4 w-4", active === item.id && "text-emerald-400")} />
-              {item.label}
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="border-t border-border p-4">
-        <div className="rounded-lg border border-border bg-zinc-950 p-3">
-          <div className="flex items-center gap-2 text-sm font-medium">
-            <Shield className="h-4 w-4 text-cyan-300" />
-            Research mode
-          </div>
-          <p className="mt-2 text-xs leading-5 text-muted-foreground">
-            Signals are decision support only. Validate before trading.
-          </p>
-        </div>
-      </div>
-    </aside>
-  );
+  return <a href={hrefFor(view, ticker)} onClick={open} aria-current={active ? "page" : undefined} {...props} />;
 }
 
 function TopBar({
-  active,
-  source,
-  analysis,
+  view,
+  quotes,
+  currentTicker,
   displayName,
-  initials,
-  onNavigate,
+  bigMoves,
+  onOpenView,
   onChooseTicker,
-  watchlist,
-  onEditName,
 }: {
-  active: SectionId;
-  source: "demo" | "live";
-  analysis: StockSageAnalysis;
+  view: ViewId;
+  quotes: Quotes;
+  currentTicker: string | null;
   displayName: string;
-  initials: string;
-  onNavigate: (id: SectionId) => void;
+  bigMoves: WatchlistQuote[];
+  onOpenView: (view: ViewId) => void;
   onChooseTicker: (ticker: string) => void;
-  watchlist: string[];
-  onEditName: () => void;
 }) {
-  const current = navItems.find((item) => item.id === active);
-  const CurrentIcon = current?.icon;
-  const watchedCurrent = watchlist.includes(analysis.ticker);
-  const currentTrend = latestChartTrend(analysis);
-  const hasPositiveWatchlistMove = watchedCurrent && currentTrend?.change ? currentTrend.change > 0 : false;
-  const alertCount = hasPositiveWatchlistMove ? 1 : 0;
-  const [searchTicker, setSearchTicker] = useState("");
+  const [query, setQuery] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    function focusSearch(event: globalThis.KeyboardEvent) {
+      const typing = event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]");
+      if (event.key === "/" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        searchInput.current?.focus();
+      }
+    }
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
 
   function submitSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const normalized = normalizeTicker(searchTicker);
-    if (!normalized) {
-      return;
+    if (normalizeTicker(query)) {
+      onChooseTicker(query);
+      setQuery("");
     }
-    onChooseTicker(normalized);
-    setSearchTicker("");
   }
 
   return (
-    <header className="sticky top-0 z-30 border-b border-border bg-black/85 shadow-[0_1px_0_rgba(16,185,129,0.08)] backdrop-blur">
-      <div className="flex h-16 items-center gap-3 px-4 sm:px-6 lg:px-8">
-        <Sheet>
-          <SheetTrigger asChild>
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              className="lg:hidden"
-              aria-label="Open navigation"
-              data-testid="mobile-menu-button"
-            >
-              <Menu className="h-4 w-4" />
-            </Button>
-          </SheetTrigger>
-          <SheetContent side="left" className="w-72 border-border bg-black p-0">
-            <SheetHeader className="border-b border-border px-4 py-5 text-left">
-              <SheetTitle>
-                <StockSageBrand />
-              </SheetTitle>
-            </SheetHeader>
-            <nav className="space-y-1 p-3">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onNavigate(item.id)}
-                    className={cn(
-                      "flex h-11 w-full items-center gap-3 rounded-md px-3 text-sm text-muted-foreground",
-                      active === item.id && "bg-zinc-900 text-foreground",
-                    )}
-                  >
-                    <Icon className="h-4 w-4" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </nav>
-          </SheetContent>
-        </Sheet>
+    <header className="z-30 border-b border-border bg-background lg:sticky lg:top-0">
+      <div className="flex flex-wrap items-center gap-x-1 px-4 py-2 sm:px-6 lg:h-14 lg:flex-nowrap lg:gap-x-0 lg:py-0 lg:pr-6 lg:pl-0">
+        <ViewLink view="overview" ticker={currentTicker} active={false} onOpen={onOpenView} className="flex min-h-11 items-center gap-2 text-base font-semibold lg:w-68 lg:px-5">
+          <Logo className="size-8" />
+          StockSage
+        </ViewLink>
 
-        <div className="hidden shrink-0 lg:block">
-          <StockSageBrand compact />
-        </div>
-
-        <div className="min-w-0 flex-1 lg:pl-3">
-          <div className="flex items-center gap-2">
-            {CurrentIcon ? <CurrentIcon className="h-4 w-4 text-emerald-400" /> : null}
-            <h2 className="truncate text-base font-semibold sm:text-lg">{current?.label}</h2>
-            <Badge variant="outline" className="hidden border-zinc-700 font-mono text-xs text-muted-foreground sm:inline-flex">
-              {source === "live" ? "LIVE" : "DEMO"}
-            </Badge>
-          </div>
-        </div>
-
-        <form
-          onSubmit={submitSearch}
-          className="hidden min-w-48 items-center gap-2 rounded-md border border-border bg-zinc-950/90 px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] sm:flex md:min-w-64"
-        >
-          <Search className="h-4 w-4 text-muted-foreground" />
-          <input
-            value={searchTicker}
-            onChange={(event) => setSearchTicker(event.target.value.toUpperCase())}
-            className="min-w-0 flex-1 bg-transparent font-mono text-sm text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground"
-            placeholder="Search ticker..."
-            aria-label="Search stock ticker"
+        <form onSubmit={submitSearch} role="search" className="order-last mt-1 mb-1 flex w-full gap-2 lg:order-none lg:my-0 lg:w-[26rem] lg:pl-6">
+          <div className="relative flex-1">
+          <Input
+            ref={searchInput}
+            aria-keyshortcuts="/"
+            value={query}
+            onChange={(event) => setQuery(event.target.value.toUpperCase())}
+            placeholder="Ticker, like AAPL"
+            aria-label="Ticker symbol"
             maxLength={12}
+            autoCapitalize="characters"
+            autoComplete="off"
+            spellCheck={false}
+            enterKeyHint="search"
+            className="peer h-11 md:h-9"
           />
+          <kbd aria-hidden="true" className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded-sm border border-border px-1.5 font-sans text-xs leading-5 text-muted-foreground peer-focus:hidden lg:block">
+            /
+          </kbd>
+          </div>
+          <Button type="submit" variant="outline" className="h-11 px-3 md:h-9">
+            <Search />
+            Search
+          </Button>
         </form>
 
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="relative shrink-0"
-              aria-label="Open watchlist notifications"
-            >
-              <Bell className="h-4 w-4" />
-              {alertCount > 0 ? (
-                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.75)]" />
-              ) : null}
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" sideOffset={10} className="w-72 border-border bg-zinc-950 p-0 text-left shadow-[0_20px_60px_rgba(0,0,0,0.35)]">
-            <WatchlistNotification analysis={analysis} source={source} watchlist={watchlist} />
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <button
-          type="button"
-          onClick={onEditName}
-          className="hidden max-w-32 truncate text-right text-sm text-muted-foreground transition-colors hover:text-foreground sm:block"
-        >
-          {displayName ? `Hi, ${firstName(displayName)}` : "Set name"}
-        </button>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={onEditName}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-cyan-300/40 bg-cyan-400 text-sm font-semibold text-black shadow-[0_0_24px_rgba(34,211,238,0.16)] transition-transform hover:scale-[1.03]"
-              aria-label={displayName ? `Edit profile for ${displayName}` : "Set display name"}
-            >
-              {initials}
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>{displayName ? `Signed in as ${displayName}` : "Set display name"}</TooltipContent>
-        </Tooltip>
+        <div className="ml-auto flex items-center sm:gap-1">
+          <ViewLink
+            view="watchlist"
+            ticker={currentTicker}
+            active={view === "watchlist"}
+            onOpen={onOpenView}
+            className="flex min-h-11 items-center px-2 text-sm underline-offset-4 hover:underline aria-[current=page]:underline lg:hidden"
+          >
+            Watchlist
+          </ViewLink>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="relative size-11 md:size-9"
+                aria-label={bigMoves.length ? `Big moves in your watchlist: ${bigMoves.length}` : "Big moves in your watchlist"}
+              >
+                <Bell />
+                {bigMoves.length ? <span className="absolute top-2.5 right-2.5 size-2 rounded-full bg-foreground ring-2 ring-background md:top-1.5 md:right-1.5" /> : null}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-72 p-1">
+              <DropdownMenuLabel className="px-3 pt-2 pb-1">Watchlist moves of {BIG_MOVE}% or more</DropdownMenuLabel>
+              {bigMoves.length ? (
+                bigMoves.map((quote) => (
+                  <DropdownMenuItem key={quote.ticker} onSelect={() => onChooseTicker(quote.ticker)} className="min-h-11 justify-between px-3 tabular-nums md:min-h-9">
+                    <span className="font-medium">{quote.ticker}</span>
+                    <span>
+                      {currency(quote.price)} <span className={cn("ml-2", toneText(quote.changePct))}>{percent(quote.changePct)}</span>
+                    </span>
+                  </DropdownMenuItem>
+                ))
+              ) : (
+                <p className="px-3 pt-1 pb-3 text-sm text-muted-foreground">Nothing in the latest trading day.</p>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <ViewLink
+            view="settings"
+            ticker={currentTicker}
+            active={view === "settings"}
+            onOpen={onOpenView}
+            aria-label="Settings"
+            className="flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-md px-2 text-sm hover:bg-muted aria-[current=page]:bg-muted md:min-h-9 md:min-w-9"
+          >
+            {displayName ? <span className="hidden max-w-40 truncate sm:inline">Hi, {displayName.split(/\s+/)[0]}</span> : null}
+            <Settings className="size-4" />
+          </ViewLink>
+        </div>
       </div>
+      <MarketStrip quotes={quotes} />
     </header>
   );
 }
 
-function WatchlistNotification({
+function StockHeader({
   analysis,
-  source,
-  watchlist,
+  watched,
+  loading,
+  onToggleWatched,
+  onRefresh,
 }: {
   analysis: StockSageAnalysis;
-  source: "demo" | "live";
-  watchlist: string[];
-}) {
-  const watchedCurrent = watchlist.includes(analysis.ticker);
-  const trend = latestChartTrend(analysis);
-  const hasTrend = watchedCurrent && trend;
-  const positiveTrend = hasTrend ? trend.change >= 0 : false;
-
-  return (
-    <div className="w-72 overflow-hidden rounded-lg">
-      <div className="border-b border-border bg-zinc-900/80 px-4 py-3">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <p className="font-medium text-foreground">Watchlist updates</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">{source === "live" ? "Live market snapshot" : "Preview snapshot"}</p>
-          </div>
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-cyan-400/25 bg-cyan-400/10">
-            <Bell className="h-4 w-4 text-cyan-300" />
-          </div>
-        </div>
-      </div>
-
-      <div className="space-y-3 p-4">
-        {watchlist.length === 0 ? (
-          <div className="rounded-md border border-dashed border-zinc-700 bg-zinc-950 p-3 text-sm text-muted-foreground">
-            No live info for your watchlist.
-          </div>
-        ) : hasTrend ? (
-          <div
-            className={cn(
-              "rounded-md border p-3",
-              positiveTrend
-                ? "border-emerald-400/25 bg-emerald-400/10"
-                : "border-rose-400/25 bg-rose-400/10",
-            )}
-          >
-            <div className="flex items-center justify-between gap-3">
-              <p className={cn("font-mono text-base font-semibold", positiveTrend ? "text-emerald-200" : "text-rose-200")}>
-                {analysis.ticker}
-              </p>
-              <Badge
-                className={cn(
-                  "border",
-                  positiveTrend
-                    ? "border-emerald-400/25 bg-emerald-400/15 text-emerald-200"
-                    : "border-rose-400/25 bg-rose-400/15 text-rose-200",
-                )}
-              >
-                {percent(trend.changePct, 2)}
-              </Badge>
-            </div>
-            <p className={cn("mt-2 text-sm", positiveTrend ? "text-emerald-100/85" : "text-rose-100/85")}>
-              {positiveTrend ? "Up" : "Down"} {currency(Math.abs(trend.change))} to {currency(trend.latest)}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Previous close in chart: {currency(trend.previous)}
-            </p>
-          </div>
-        ) : (
-          <div className="rounded-md border border-zinc-800 bg-zinc-950 p-3 text-sm text-muted-foreground">
-            No live info for this watchlist symbol yet. Analyze a saved symbol to refresh its trend.
-          </div>
-        )}
-
-        {watchlist.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5">
-            {watchlist.slice(0, 8).map((symbol) => (
-              <span key={symbol} className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-300">
-                {symbol}
-              </span>
-            ))}
-          </div>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function ControlRail({
-  ticker,
-  capital,
-  targetPct,
-  lossPct,
-  timeframe,
-  setTicker,
-  setCapital,
-  setTargetPct,
-  setLossPct,
-  setTimeframe,
-  onAnalyze,
-  loading,
-  onQuickTicker,
-  onAddWatchlist,
-  watchlist,
-}: {
-  ticker: string;
-  capital: number;
-  targetPct: number;
-  lossPct: number;
-  timeframe: Timeframe;
-  setTicker: (value: string) => void;
-  setCapital: (value: number) => void;
-  setTargetPct: (value: number) => void;
-  setLossPct: (value: number) => void;
-  setTimeframe: (value: Timeframe) => void;
-  onAnalyze: (event?: FormEvent<HTMLFormElement>) => void;
+  watched: boolean;
   loading: boolean;
-  onQuickTicker: (ticker: string) => void;
-  onAddWatchlist: (ticker?: string) => void;
-  watchlist: string[];
+  onToggleWatched: () => void;
+  onRefresh: () => void;
 }) {
-  const normalizedTicker = normalizeTicker(ticker);
-  const tickerSaved = Boolean(normalizedTicker && watchlist.includes(normalizedTicker));
+  const { quote, profile, ticker } = analysis;
+  const today = analysis.chart[analysis.chart.length - 1];
 
   return (
-    <aside className="min-w-0 xl:sticky xl:top-24 xl:h-[calc(100vh-7rem)] xl:overflow-y-auto">
-      <form onSubmit={onAnalyze} className="rounded-lg border border-border bg-card/70 p-4">
-        <div className="mb-4 flex items-center justify-between">
-          <div>
-            <h3 className="font-semibold">Trade Parameters</h3>
-            <p className="text-sm text-muted-foreground">Ticker, capital, risk.</p>
-          </div>
-          <SlidersHorizontal className="h-5 w-5 text-cyan-300" />
-        </div>
-
-        <div className="space-y-4">
-          <label className="block space-y-2">
-            <span className="text-sm font-medium text-muted-foreground">Ticker Symbol</span>
-            <div className="flex gap-2">
-              <Input
-                value={ticker}
-                onChange={(event) => setTicker(event.target.value.toUpperCase())}
-                className="font-mono"
-                placeholder="NVDA"
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                onClick={() => onAddWatchlist(ticker)}
-                aria-label={tickerSaved ? `${normalizedTicker} is in watchlist` : "Save ticker"}
-                className={cn(tickerSaved && "border-emerald-400/35 bg-emerald-400/10 text-emerald-300")}
-              >
-                <Star className={cn("h-4 w-4", tickerSaved && "fill-current")} />
-              </Button>
-            </div>
-          </label>
-
-          <label className="block space-y-2">
-            <span className="text-sm font-medium text-muted-foreground">Capital Deployment</span>
-            <Input
-              value={capital}
-              type="number"
-              min={1}
-              onChange={(event) => setCapital(Number(event.target.value))}
-              className="font-mono"
-            />
-          </label>
-
-          <div className="space-y-3">
-            <div className="flex justify-between text-sm">
-              <span className="font-medium text-muted-foreground">Target Profit</span>
-              <span className="font-mono text-emerald-300">{targetPct}%</span>
-            </div>
-            <Slider value={[targetPct]} min={1} max={100} step={1} onValueChange={([value]) => setTargetPct(value)} />
-          </div>
-
-          <div className="space-y-3">
-            <div className="flex justify-between text-sm">
-              <span className="font-medium text-muted-foreground">Max Loss</span>
-              <span className="font-mono text-rose-300">{lossPct}%</span>
-            </div>
-            <Slider value={[lossPct]} min={1} max={50} step={1} onValueChange={([value]) => setLossPct(value)} />
-          </div>
-
-          <label className="block space-y-2">
-            <span className="text-sm font-medium text-muted-foreground">Time Horizon</span>
-            <Select value={timeframe} onValueChange={(value) => setTimeframe(value as Timeframe)}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="1w">1 Week</SelectItem>
-                <SelectItem value="1m">1 Month</SelectItem>
-                <SelectItem value="3m">3 Months</SelectItem>
-                <SelectItem value="6m">6 Months</SelectItem>
-              </SelectContent>
-            </Select>
-          </label>
-
-          <Button className="w-full" disabled={loading} data-testid="analyze-button">
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            Execute Analysis
-          </Button>
-        </div>
-      </form>
-
-      <div className="mt-4 rounded-lg border border-border bg-card/70 p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="font-semibold">Quick Tickers</h3>
-          <Gauge className="h-4 w-4 text-muted-foreground" />
-        </div>
-        <div className="grid grid-cols-3 gap-2">
-          {quickTickers.map((symbol) => (
-            <Button key={symbol} type="button" variant="outline" size="sm" className="font-mono" onClick={() => onQuickTicker(symbol)}>
-              {symbol}
-            </Button>
-          ))}
-        </div>
-      </div>
-    </aside>
-  );
-}
-
-function ErrorBanner({ message }: { message: string }) {
-  const invalidTicker = message.toLowerCase().includes("not a valid ticker");
-
-  return (
-    <div
-      className={cn(
-        "overflow-hidden rounded-lg shadow-[0_0_32px_rgba(244,63,94,0.08)]",
-        invalidTicker
-          ? "border border-rose-400/30 bg-[linear-gradient(135deg,rgba(244,63,94,0.16),rgba(8,8,8,0.9))]"
-          : "border border-amber-400/25 bg-[linear-gradient(135deg,rgba(245,158,11,0.14),rgba(8,8,8,0.88))]",
-      )}
-    >
-      <div className={cn("flex items-start gap-3 p-4 text-sm", invalidTicker ? "text-rose-50" : "text-amber-50")}>
-        <div
-          className={cn(
-            "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border",
-            invalidTicker ? "border-rose-300/30 bg-rose-400/10" : "border-amber-300/30 bg-amber-400/10",
-          )}
-        >
-          <AlertTriangle className={cn("h-4 w-4", invalidTicker ? "text-rose-300" : "text-amber-300")} />
-        </div>
-        <div className="min-w-0">
-          <div className={cn("font-medium", invalidTicker ? "text-rose-100" : "text-amber-100")}>
-            {invalidTicker ? "Invalid ticker" : "Live analysis is unavailable"}
-          </div>
-          <div className={cn("mt-1 leading-6", invalidTicker ? "text-rose-100/75" : "text-amber-100/75")}>{message}</div>
-          {!invalidTicker ? (
-            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-amber-100/65">
-              <Terminal className="h-3.5 w-3.5" />
-              <span className="font-mono">cd services/api && uvicorn app.main:app --reload --port 8000</span>
-            </div>
-          ) : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function NamePrompt({
-  draftName,
-  setDraftName,
-  onSave,
-  onSkip,
-}: {
-  draftName: string;
-  setDraftName: (value: string) => void;
-  onSave: (event?: FormEvent<HTMLFormElement>) => void;
-  onSkip: () => void;
-}) {
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm">
-      <form
-        onSubmit={onSave}
-        className="w-full max-w-md rounded-lg border border-emerald-400/25 bg-zinc-950 p-5 shadow-[0_0_60px_rgba(16,185,129,0.12)]"
-      >
-        <div className="mb-5">
-          <StockSageBrand compact />
-        </div>
-        <h2 className="text-2xl font-semibold">Welcome to StockSage</h2>
-        <p className="mt-2 text-sm leading-6 text-muted-foreground">
-          Enter your display name so the dashboard can personalize your profile avatar and settings.
+    <div className="flex flex-wrap items-start gap-x-8 gap-y-4 px-4 pt-5 pb-3 sm:px-6">
+      <div className="min-w-0">
+        <h1 className="text-sm font-medium">
+          {profile.name} <span className="text-muted-foreground">{ticker}</span>
+        </h1>
+        <p className="mt-0.5 flex flex-wrap items-baseline gap-x-3 tabular-nums">
+          <span className="text-3xl font-semibold tracking-tight">{currency(quote.price)}</span>
+          <span className={cn("text-base", toneText(quote.change))}>
+            {signedCurrency(quote.change)} ({percent(quote.changePct)})
+          </span>
         </p>
-        <label className="mt-5 block space-y-2">
-          <span className="text-sm font-medium text-muted-foreground">Display name</span>
-          <Input
-            autoFocus
-            value={draftName}
-            onChange={(event) => setDraftName(event.target.value)}
-            placeholder="Put your name here"
-            maxLength={48}
-          />
-        </label>
-        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-          <Button type="button" variant="outline" onClick={onSkip}>
-            Skip for now
-          </Button>
-          <Button type="submit" disabled={!draftName.trim()}>
-            Save Name
-          </Button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-function OverviewSection({
-  analysis,
-  loading,
-  positiveMove,
-  capital,
-}: {
-  analysis: StockSageAnalysis;
-  loading: boolean;
-  positiveMove: boolean;
-  capital: number;
-}) {
-  return (
-    <div className="space-y-5">
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricCard
-          label="Last Price"
-          value={currency(analysis.quote.price)}
-          change={percent(analysis.quote.changePct, 2)}
-          tone={positiveMove ? "positive" : "negative"}
-          icon={positiveMove ? ArrowUpRight : ArrowDownRight}
-          loading={loading}
-        />
-        <MetricCard
-          label="AI Confidence"
-          value={`${(analysis.signal.confidence * 100).toFixed(1)}%`}
-          change={analysis.signal.trend.toUpperCase()}
-          tone={analysis.signal.tone}
-          icon={Activity}
-          loading={loading}
-        />
-        <MetricCard
-          label="Forecast Price"
-          value={currency(analysis.forecast.price)}
-          change={percent(analysis.forecast.expectedReturnPct, 2)}
-          tone={analysis.forecast.expectedReturnPct >= 0 ? "positive" : "negative"}
-          icon={LineChart}
-          loading={loading}
-        />
-        <MetricCard
-          label="Risk / Reward"
-          value={ratio(analysis.metrics.riskReward)}
-          change={`${currency(capital * (analysis.metrics.riskReward / 100), true)} modeled`}
-          tone={analysis.metrics.riskReward >= 2 ? "positive" : "warning"}
-          icon={WalletCards}
-          loading={loading}
-        />
+        <p className="mt-0.5 text-xs text-muted-foreground">Since the previous close. Updated {dateTime(analysis.generatedAt)}.</p>
       </div>
 
-      <div className="grid gap-5 2xl:grid-cols-[minmax(0,1fr)_390px]">
-        <Card className="overflow-hidden">
-          <CardHeader className="flex flex-row items-start justify-between gap-4">
-            <div>
-              <CardTitle>Price, Forecast, and Risk Levels</CardTitle>
-              <p className="mt-1 text-sm text-muted-foreground">Candlesticks with MA20, MA50, forecast range, target, and stop.</p>
-            </div>
-            <Badge variant="outline" className="border-cyan-500/30 text-cyan-300">
-              {analysis.forecast.label}
-            </Badge>
-          </CardHeader>
-          <CardContent>
-            <PriceChart analysis={analysis} />
-          </CardContent>
-        </Card>
+      <dl className="order-last grid w-full grid-cols-2 gap-x-8 gap-y-3 text-sm tabular-nums sm:grid-cols-4 2xl:order-none 2xl:w-auto 2xl:flex-1 2xl:grid-cols-[repeat(4,minmax(0,11rem))]">
+        {today ? <RangeStat label="Day range" low={today.low} high={today.high} value={quote.price} /> : null}
+        {profile.fiftyTwoWeekLow !== null && profile.fiftyTwoWeekHigh !== null ? (
+          <RangeStat label="52-week range" low={profile.fiftyTwoWeekLow} high={profile.fiftyTwoWeekHigh} value={quote.price} />
+        ) : null}
+        {today ? <Stat label="Volume">{compactNumber(today.volume)}</Stat> : null}
+        {profile.averageVolume !== null ? <Stat label="Average volume">{compactNumber(profile.averageVolume)}</Stat> : null}
+      </dl>
 
-        <div className="grid gap-5">
-          <StrategyPanel analysis={analysis} />
-          <RiskPanel analysis={analysis} />
-        </div>
-      </div>
-
-      <div className="grid gap-5 lg:grid-cols-3">
-        <IndicatorPanel analysis={analysis} />
-        <ForecastSummary analysis={analysis} />
-        <MarketPulse analysis={analysis} />
-      </div>
-    </div>
-  );
-}
-
-function MetricCard({
-  label,
-  value,
-  change,
-  tone,
-  icon: Icon,
-  loading,
-}: {
-  label: string;
-  value: string;
-  change: string;
-  tone: Tone | "neutral";
-  icon: typeof Activity;
-  loading?: boolean;
-}) {
-  return (
-    <Card>
-      <CardContent className="p-5">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-sm text-muted-foreground">{label}</p>
-            {loading ? <Skeleton className="mt-3 h-8 w-28" /> : <div className="mt-3 truncate font-mono text-3xl font-semibold">{value}</div>}
-          </div>
-          <div className={cn("rounded-md border p-2", toneClasses(tone))}>
-            <Icon className="h-4 w-4" />
-          </div>
-        </div>
-        <div className={cn("mt-4 inline-flex rounded-md border px-2 py-1 font-mono text-xs", toneClasses(tone))}>{change}</div>
-      </CardContent>
-    </Card>
-  );
-}
-
-function PriceChart({ analysis }: { analysis: StockSageAnalysis }) {
-  const history = analysis.chart.slice(-92);
-  const forecast = analysis.forecast.path;
-  const width = 920;
-  const height = 430;
-  const top = 18;
-  const priceBottom = 312;
-  const volumeTop = 340;
-  const volumeHeight = 58;
-  const total = history.length + forecast.length + 1;
-
-  const yValues = [
-    ...history.flatMap((point) => [point.high, point.low, point.ma20, point.ma50].filter((value): value is number => value !== null)),
-    ...forecast.flatMap((point) => [point.upper, point.lower, point.price]),
-    analysis.metrics.targetPrice,
-    analysis.metrics.stopLossPrice,
-  ];
-  const minY = Math.min(...yValues);
-  const maxY = Math.max(...yValues);
-  const pad = (maxY - minY) * 0.1 || 1;
-  const yMin = minY - pad;
-  const yMax = maxY + pad;
-  const maxVolume = Math.max(...history.map((point) => point.volume));
-  const candleWidth = Math.max(2.5, Math.min(7, width / total * 0.5));
-
-  const xForHistory = (index: number) => (index / (total - 1)) * width;
-  const xForForecast = (index: number) => ((history.length + index) / (total - 1)) * width;
-  const yForPrice = (value: number) => top + ((yMax - value) / (yMax - yMin)) * (priceBottom - top);
-  const yForVolume = (value: number) => volumeTop + volumeHeight - (value / maxVolume) * volumeHeight;
-
-  const linePath = (points: Array<{ x: number; y: number }>) =>
-    points.map((point, index) => `${index === 0 ? "M" : "L"} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`).join(" ");
-  const svgNum = (value: number) => value.toFixed(2);
-
-  const ma20 = history
-    .map((point, index) => (point.ma20 ? { x: xForHistory(index), y: yForPrice(point.ma20) } : null))
-    .filter((point): point is { x: number; y: number } => Boolean(point));
-  const ma50 = history
-    .map((point, index) => (point.ma50 ? { x: xForHistory(index), y: yForPrice(point.ma50) } : null))
-    .filter((point): point is { x: number; y: number } => Boolean(point));
-
-  const forecastLine = [
-    { x: xForHistory(history.length - 1), y: yForPrice(history[history.length - 1].close) },
-    ...forecast.map((point, index) => ({ x: xForForecast(index + 1), y: yForPrice(point.price) })),
-  ];
-  const upper = [
-    { x: xForHistory(history.length - 1), y: yForPrice(history[history.length - 1].close) },
-    ...forecast.map((point, index) => ({ x: xForForecast(index + 1), y: yForPrice(point.upper) })),
-  ];
-  const lower = [
-    ...forecast
-      .map((point, index) => ({ x: xForForecast(index + 1), y: yForPrice(point.lower) }))
-      .reverse(),
-    { x: xForHistory(history.length - 1), y: yForPrice(history[history.length - 1].close) },
-  ];
-  const rangePath = `${upper.map((point, index) => `${index === 0 ? "M" : "L"} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`).join(" ")} ${lower
-    .map((point) => `L ${point.x.toFixed(2)} ${point.y.toFixed(2)}`)
-    .join(" ")} Z`;
-
-  const targetY = yForPrice(analysis.metrics.targetPrice);
-  const stopY = yForPrice(analysis.metrics.stopLossPrice);
-
-  return (
-    <div className="relative h-[360px] w-full sm:h-[430px]">
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" role="img" aria-label={`${analysis.ticker} price forecast chart`}>
-        <defs>
-          <linearGradient id="forecast-fill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="#06b6d4" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="#06b6d4" stopOpacity="0.02" />
-          </linearGradient>
-        </defs>
-
-        {Array.from({ length: 5 }).map((_, index) => {
-          const y = top + (index / 4) * (priceBottom - top);
-          return <line key={index} x1="0" x2={width} y1={y} y2={y} stroke="#27272a" strokeDasharray="4 6" />;
-        })}
-
-        <path d={rangePath} fill="url(#forecast-fill)" />
-        <path d={linePath(forecastLine)} fill="none" stroke="#06b6d4" strokeDasharray="8 7" strokeWidth="3" />
-        {ma20.length > 1 ? <path d={linePath(ma20)} fill="none" stroke="#f59e0b" strokeWidth="2" opacity="0.85" /> : null}
-        {ma50.length > 1 ? <path d={linePath(ma50)} fill="none" stroke="#22c55e" strokeWidth="2" opacity="0.9" /> : null}
-
-        <line x1="0" x2={width} y1={svgNum(targetY)} y2={svgNum(targetY)} stroke="#22c55e" strokeDasharray="7 7" opacity="0.7" />
-        <line x1="0" x2={width} y1={svgNum(stopY)} y2={svgNum(stopY)} stroke="#fb7185" strokeDasharray="7 7" opacity="0.7" />
-
-        {history.map((point, index) => {
-          const x = xForHistory(index);
-          const openY = yForPrice(point.open);
-          const closeY = yForPrice(point.close);
-          const highY = yForPrice(point.high);
-          const lowY = yForPrice(point.low);
-          const up = point.close >= point.open;
-          const color = up ? "#22c55e" : "#fb7185";
-          const bodyY = Math.min(openY, closeY);
-          const bodyHeight = Math.max(2, Math.abs(closeY - openY));
-          const volumeY = yForVolume(point.volume);
-          return (
-            <g key={point.date}>
-              <line x1={svgNum(x)} x2={svgNum(x)} y1={svgNum(highY)} y2={svgNum(lowY)} stroke={color} strokeWidth="1.5" opacity="0.9" />
-              <rect
-                x={svgNum(x - candleWidth / 2)}
-                y={svgNum(bodyY)}
-                width={svgNum(candleWidth)}
-                height={svgNum(bodyHeight)}
-                rx="1"
-                fill={color}
-                opacity="0.85"
-              />
-              <rect
-                x={svgNum(x - candleWidth / 2)}
-                y={svgNum(volumeY)}
-                width={svgNum(candleWidth)}
-                height={svgNum(volumeTop + volumeHeight - volumeY)}
-                rx="1"
-                fill={color}
-                opacity="0.24"
-              />
-            </g>
-          );
-        })}
-
-        <text x="0" y={svgNum(targetY - 8)} fill="#22c55e" fontSize="12" fontFamily="monospace">
-          TP {currency(analysis.metrics.targetPrice)}
-        </text>
-        <text x="0" y={svgNum(stopY + 17)} fill="#fb7185" fontSize="12" fontFamily="monospace">
-          SL {currency(analysis.metrics.stopLossPrice)}
-        </text>
-        <text x={width - 120} y="20" fill="#a1a1aa" fontSize="12">
-          MA20
-        </text>
-        <circle cx={width - 132} cy="16" r="5" fill="#f59e0b" />
-        <text x={width - 62} y="20" fill="#a1a1aa" fontSize="12">
-          MA50
-        </text>
-        <circle cx={width - 74} cy="16" r="5" fill="#22c55e" />
-      </svg>
-    </div>
-  );
-}
-
-function StrategyPanel({ analysis }: { analysis: StockSageAnalysis }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Execution Strategy</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className={cn("rounded-lg border p-4", toneClasses(analysis.signal.tone))}>
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-sm opacity-80">Model recommendation</div>
-              <div className="mt-1 text-2xl font-semibold">{analysis.signal.recommendation}</div>
-            </div>
-            {analysis.signal.tone === "positive" ? <CheckCircle2 className="h-8 w-8" /> : <XCircle className="h-8 w-8" />}
-          </div>
-          <ProgressBar value={analysis.signal.confidence * 100} tone={analysis.signal.tone} className="mt-4" />
-        </div>
-
-        <div className="mt-4 grid grid-cols-2 gap-3">
-          <SmallStat label="Trend" value={analysis.signal.trend} />
-          <SmallStat label="Momentum" value={analysis.metrics.momentum} />
-          <SmallStat label="MA50" value={analysis.metrics.maTrend} />
-          <SmallStat label="Volume" value={analysis.metrics.volumeState} />
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-function RiskPanel({ analysis }: { analysis: StockSageAnalysis }) {
-  const total = Math.max(analysis.metrics.potentialProfit + analysis.metrics.potentialLoss, 1);
-  const lossWidth = (analysis.metrics.potentialLoss / total) * 100;
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Risk Controls</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="grid grid-cols-2 gap-3">
-          <SmallStat label="Target" value={currency(analysis.metrics.targetPrice)} positive />
-          <SmallStat label="Stop Loss" value={currency(analysis.metrics.stopLossPrice)} negative />
-        </div>
-        <div>
-          <div className="mb-2 flex justify-between text-sm text-muted-foreground">
-            <span>Capital at risk vs potential gain</span>
-            <span className="font-mono">{ratio(analysis.metrics.riskReward)}</span>
-          </div>
-          <div className="flex h-10 overflow-hidden rounded-md border border-border bg-zinc-950">
-            <div className="flex items-center justify-center bg-rose-500/20 text-xs text-rose-200" style={{ width: `${lossWidth}%` }}>
-              -{currency(analysis.metrics.potentialLoss, true)}
-            </div>
-            <div className="flex flex-1 items-center justify-center bg-emerald-500/20 text-xs text-emerald-200">
-              +{currency(analysis.metrics.potentialProfit, true)}
-            </div>
-          </div>
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-function IndicatorPanel({ analysis }: { analysis: StockSageAnalysis }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Technical State</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div>
-          <div className="mb-2 flex justify-between text-sm text-muted-foreground">
-            <span>RSI (14)</span>
-            <span className="font-mono text-foreground">{analysis.metrics.rsi.toFixed(1)}</span>
-          </div>
-          <div className="relative h-3 rounded-full bg-zinc-900">
-            <div className="absolute left-0 top-0 h-3 w-[30%] rounded-l-full bg-cyan-500/20" />
-            <div className="absolute right-0 top-0 h-3 w-[30%] rounded-r-full bg-rose-500/20" />
-            <div className="absolute top-[-5px] h-5 w-2 rounded-full bg-amber-300" style={{ left: `calc(${Math.min(Math.max(analysis.metrics.rsi, 0), 100)}% - 4px)` }} />
-          </div>
-        </div>
-        <RsiSparkline points={analysis.chart.slice(-48)} />
-      </CardContent>
-    </Card>
-  );
-}
-
-function ForecastSummary({ analysis }: { analysis: StockSageAnalysis }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Forecast Range</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <SmallStat label="Expected price" value={currency(analysis.forecast.price)} positive={analysis.forecast.expectedReturnPct >= 0} />
-        <SmallStat label="80% lower" value={currency(analysis.forecast.lower)} />
-        <SmallStat label="80% upper" value={currency(analysis.forecast.upper)} />
-        <SmallStat label="Validation MAPE" value={`${analysis.forecast.validationMape.toFixed(1)}%`} />
-      </CardContent>
-    </Card>
-  );
-}
-
-function MarketPulse({ analysis }: { analysis: StockSageAnalysis }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Market Pulse</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <SmallStat label="Volatility" value={`${analysis.metrics.volatility.toFixed(1)}%`} />
-        <SmallStat label="Market cap" value={analysis.profile.marketCapLabel || "N/A"} />
-        <SmallStat label="Beta" value={analysis.profile.beta?.toFixed(2) || "N/A"} />
-        <SmallStat label="Avg volume" value={analysis.profile.averageVolume?.toLocaleString() || "N/A"} />
-      </CardContent>
-    </Card>
-  );
-}
-
-function ForecastSection({ analysis, loading }: { analysis: StockSageAnalysis; loading: boolean }) {
-  return (
-    <div className="space-y-5">
-      <div className="grid gap-4 sm:grid-cols-3">
-        <MetricCard label="Forecast Horizon" value={`${analysis.forecast.horizonDays}d`} change={analysis.forecast.label} tone="neutral" icon={CalendarDays} loading={loading} />
-        <MetricCard label="Expected Move" value={percent(analysis.forecast.expectedReturnPct, 2)} change={currency(analysis.forecast.price)} tone={analysis.forecast.expectedReturnPct >= 0 ? "positive" : "negative"} icon={TrendingUp} loading={loading} />
-        <MetricCard label="Uncertainty Width" value={currency(analysis.forecast.upper - analysis.forecast.lower)} change="80% range" tone="warning" icon={Gauge} loading={loading} />
-      </div>
-      <Card>
-        <CardHeader>
-          <CardTitle>Forecast Path</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <ForecastPathChart analysis={analysis} />
-        </CardContent>
-      </Card>
-      <div className="grid gap-5 md:grid-cols-3">
-        {analysis.forecast.path.slice(-3).map((point) => (
-          <Card key={point.date}>
-            <CardContent className="p-5">
-              <p className="text-sm text-muted-foreground">{point.date}</p>
-              <div className="mt-2 font-mono text-2xl font-semibold">{currency(point.price)}</div>
-              <p className="mt-2 text-sm text-muted-foreground">
-                {currency(point.lower)} to {currency(point.upper)}
-              </p>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function ForecastPathChart({ analysis }: { analysis: StockSageAnalysis }) {
-  const width = 900;
-  const height = 280;
-  const points = analysis.forecast.path;
-  const all = points.flatMap((point) => [point.lower, point.price, point.upper]);
-  const min = Math.min(...all);
-  const max = Math.max(...all);
-  const y = (value: number) => 20 + ((max - value) / (max - min || 1)) * 220;
-  const x = (index: number) => (index / Math.max(points.length - 1, 1)) * width;
-  const path = (key: keyof ForecastPoint) =>
-    points.map((point, index) => `${index === 0 ? "M" : "L"} ${x(index).toFixed(2)} ${y(point[key] as number).toFixed(2)}`).join(" ");
-  const upper = points.map((point, index) => `${index === 0 ? "M" : "L"} ${x(index).toFixed(2)} ${y(point.upper).toFixed(2)}`).join(" ");
-  const lower = points
-    .map((point, index) => `L ${x(index).toFixed(2)} ${y(point.lower).toFixed(2)}`)
-    .reverse()
-    .join(" ");
-
-  return (
-    <div className="h-[280px] w-full">
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" role="img" aria-label="Forecast path">
-        {Array.from({ length: 4 }).map((_, index) => {
-          const yLine = 20 + index * 70;
-          return <line key={index} x1="0" x2={width} y1={yLine} y2={yLine} stroke="#27272a" strokeDasharray="4 6" />;
-        })}
-        <path d={`${upper} ${lower} Z`} fill="#06b6d4" opacity="0.14" />
-        <path d={path("price")} fill="none" stroke="#06b6d4" strokeWidth="3" />
-      </svg>
-    </div>
-  );
-}
-
-function WatchlistSection({
-  analysis,
-  watchlist,
-  recent,
-  onChooseTicker,
-  onRemove,
-  onAdd,
-}: {
-  analysis: StockSageAnalysis;
-  watchlist: string[];
-  recent: string[];
-  onChooseTicker: (ticker: string) => void;
-  onRemove: (ticker: string) => void;
-  onAdd: (ticker?: string) => void;
-}) {
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-        <div>
-          <h3 className="text-xl font-semibold">Saved Symbols</h3>
-          <p className="text-sm text-muted-foreground">Stored locally in this browser.</p>
-        </div>
-        <Button type="button" onClick={() => onAdd(analysis.ticker)}>
-          <BookmarkPlus className="h-4 w-4" />
-          Add {analysis.ticker}
+      <div className="flex gap-2 sm:ml-auto">
+        <Button type="button" variant="outline" className="h-11 px-3 md:h-9" aria-pressed={watched} onClick={onToggleWatched}>
+          <Star className={cn(watched && "fill-current")} />
+          {watched ? "Watching" : "Watch"}
+        </Button>
+        <Button type="button" variant="outline" className="h-11 px-3 md:h-9" onClick={onRefresh} disabled={loading}>
+          {loading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+          Refresh
         </Button>
       </div>
-
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {watchlist.map((symbol) => (
-          <Card key={symbol}>
-            <CardContent className="flex items-center justify-between gap-4 p-5">
-              <button type="button" className="min-w-0 text-left" onClick={() => onChooseTicker(symbol)}>
-                <div className="font-mono text-2xl font-semibold">{symbol}</div>
-                <div className="mt-1 text-sm text-muted-foreground">{symbol === analysis.ticker ? "Current analysis" : "Tap to load"}</div>
-              </button>
-              <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" size="icon" onClick={() => onChooseTicker(symbol)} aria-label={`Analyze ${symbol}`}>
-                  <ChevronRight className="h-4 w-4" />
-                </Button>
-                <Button type="button" variant="ghost" size="icon" onClick={() => onRemove(symbol)} aria-label={`Remove ${symbol}`}>
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Recent Analysis</CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-wrap gap-2">
-          {recent.map((symbol) => (
-            <Button key={symbol} type="button" variant="outline" size="sm" className="font-mono" onClick={() => onChooseTicker(symbol)}>
-              {symbol}
-            </Button>
-          ))}
-        </CardContent>
-      </Card>
     </div>
   );
 }
 
-function NewsSection({ analysis }: { analysis: StockSageAnalysis }) {
+function Stat({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
-      {analysis.news.map((item) => (
-        <a
-          key={`${item.publisher}-${item.title}`}
-          href={item.url}
-          target="_blank"
-          rel="noreferrer"
-          className="group overflow-hidden rounded-lg border border-border bg-card transition-colors hover:border-emerald-400/40"
-        >
-          <div className="aspect-[16/9] bg-zinc-900">
-            {item.imageUrl ? (
-              <div
-                className="h-full w-full bg-cover bg-center opacity-75 transition-opacity group-hover:opacity-100"
-                style={{ backgroundImage: `url(${item.imageUrl})` }}
-              />
-            ) : (
-              <div className="flex h-full items-center justify-center">
-                <Newspaper className="h-10 w-10 text-muted-foreground" />
-              </div>
-            )}
-          </div>
-          <div className="p-5">
-            <div className="mb-3 flex items-center justify-between gap-3 text-xs text-muted-foreground">
-              <span>{item.publisher}</span>
-              <span>{formattedDate(item.publishedAt)}</span>
-            </div>
-            <h3 className="line-clamp-3 text-lg font-semibold leading-7">{item.title}</h3>
-            <div className="mt-4 inline-flex items-center gap-2 text-sm text-emerald-300">
-              Read story <ChevronRight className="h-4 w-4" />
-            </div>
-          </div>
-        </a>
-      ))}
+    <div>
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="mt-1">{children}</dd>
     </div>
   );
 }
 
-function ProfileSection({ analysis }: { analysis: StockSageAnalysis }) {
-  const metrics = [
-    ["Market Cap", analysis.profile.marketCapLabel || "N/A"],
-    ["52W High", currency(analysis.profile.fiftyTwoWeekHigh)],
-    ["52W Low", currency(analysis.profile.fiftyTwoWeekLow)],
-    ["Avg Volume", analysis.profile.averageVolume?.toLocaleString() || "N/A"],
-    ["Trailing P/E", analysis.profile.trailingPe?.toFixed(2) || "N/A"],
-    ["Forward P/E", analysis.profile.forwardPe?.toFixed(2) || "N/A"],
-    ["Price / Book", analysis.profile.priceToBook?.toFixed(2) || "N/A"],
-    ["Profit Margin", analysis.profile.profitMargin ? percent(analysis.profile.profitMargin * 100, 2) : "N/A"],
-    ["ROE", analysis.profile.returnOnEquity ? percent(analysis.profile.returnOnEquity * 100, 2) : "N/A"],
-    ["Dividend Yield", analysis.profile.dividendYield ? percent(analysis.profile.dividendYield * 100, 2) : "N/A"],
-    ["Beta", analysis.profile.beta?.toFixed(2) || "N/A"],
-  ];
-
+/** Where the price sits between the low and the high. */
+function RangeStat({ label, low, high, value }: { label: string; low: number; high: number; value: number }) {
+  const position = high > low ? Math.max(0, Math.min(100, ((value - low) / (high - low)) * 100)) : 50;
   return (
-    <div className="space-y-5">
-      <Card>
-        <CardContent className="p-6">
-          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-            <div>
-              <h3 className="text-2xl font-semibold">{analysis.profile.name}</h3>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {analysis.profile.industry} / {analysis.profile.sector}
-              </p>
-            </div>
-            {analysis.profile.website ? (
-              <Button type="button" variant="outline" asChild>
-                <a href={analysis.profile.website} target="_blank" rel="noreferrer">
-                  <Globe className="h-4 w-4" />
-                  Website
-                </a>
-              </Button>
-            ) : null}
-          </div>
-          <Separator className="my-5" />
-          <p className="max-w-5xl leading-7 text-muted-foreground">{analysis.profile.summary}</p>
-        </CardContent>
-      </Card>
+    <Stat label={label}>
+      <span className="flex justify-between gap-2">
+        <span>{low.toFixed(2)}</span>
+        <span>{high.toFixed(2)}</span>
+      </span>
+      <span aria-hidden="true" className="relative mt-1.5 block h-1 rounded-full bg-track">
+        <span className="absolute top-1/2 h-3 w-1 -translate-1/2 rounded-full bg-foreground ring-2 ring-background" style={{ left: `${position}%` }} />
+      </span>
+    </Stat>
+  );
+}
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        {metrics.map(([label, value]) => (
-          <Card key={label}>
-            <CardContent className="p-5">
-              <p className="text-sm text-muted-foreground">{label}</p>
-              <p className="mt-2 font-mono text-2xl font-semibold">{value}</p>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+function StockLoading({ ticker }: { ticker: string | null }) {
+  return (
+    <div role="status" className="px-4 py-5 sm:px-6">
+      <p className="text-lg text-muted-foreground">Loading {ticker}</p>
+      <Skeleton className="mt-2 h-10 w-64 max-w-full" />
+      <Skeleton className="mt-20 h-[26rem] w-full" />
     </div>
   );
 }
 
-function SettingsSection({
-  capital,
-  targetPct,
-  lossPct,
-  timeframe,
-  displayName,
-  draftName,
-  watchlist,
-  recent,
-  setCapital,
-  setTargetPct,
-  setLossPct,
-  setTimeframe,
-  setDraftName,
-  onAnalyze,
-  onSaveName,
-  onResetName,
-  loading,
-}: {
-  capital: number;
-  targetPct: number;
-  lossPct: number;
-  timeframe: Timeframe;
-  displayName: string;
-  draftName: string;
-  watchlist: string[];
-  recent: string[];
-  setCapital: (value: number) => void;
-  setTargetPct: (value: number) => void;
-  setLossPct: (value: number) => void;
-  setTimeframe: (value: Timeframe) => void;
-  setDraftName: (value: string) => void;
-  onAnalyze: () => void;
-  onSaveName: (event?: FormEvent<HTMLFormElement>) => void;
-  onResetName: () => void;
-  loading: boolean;
-}) {
-  return (
-    <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
-      <Card>
-        <CardHeader>
-          <CardTitle>Profile and Defaults</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-5">
-          <form onSubmit={onSaveName} className="rounded-lg border border-border bg-zinc-950 p-4">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md border border-cyan-300/40 bg-cyan-400 font-semibold text-black">
-                {initialsForName(displayName || draftName)}
-              </div>
-              <label className="min-w-0 flex-1 space-y-2">
-                <span className="text-sm text-muted-foreground">Display name</span>
-                <Input
-                  value={draftName}
-                  onChange={(event) => setDraftName(event.target.value)}
-                  placeholder="Put your name here"
-                  maxLength={48}
-                />
-              </label>
-            </div>
-            <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:justify-end">
-              <Button type="button" variant="outline" onClick={onResetName}>
-                Reset Name
-              </Button>
-              <Button type="submit" disabled={!draftName.trim()}>
-                Save Profile
-              </Button>
-            </div>
-          </form>
+function SettingsPage({ displayName, onSave }: { displayName: string; onSave: (name: string) => void }) {
+  const [draft, setDraft] = useState(displayName);
+  const saved = draft.trim() === displayName;
 
-          <div className="grid gap-4 md:grid-cols-2">
-            <label className="space-y-2">
-              <span className="text-sm text-muted-foreground">Default Capital</span>
-              <Input value={capital} type="number" onChange={(event) => setCapital(Number(event.target.value))} />
-            </label>
-            <label className="space-y-2">
-              <span className="text-sm text-muted-foreground">Default Horizon</span>
-              <Select value={timeframe} onValueChange={(value) => setTimeframe(value as Timeframe)}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="1w">1 Week</SelectItem>
-                  <SelectItem value="1m">1 Month</SelectItem>
-                  <SelectItem value="3m">3 Months</SelectItem>
-                  <SelectItem value="6m">6 Months</SelectItem>
-                </SelectContent>
-              </Select>
-            </label>
-          </div>
-          <div className="space-y-3">
-            <div className="flex justify-between text-sm">
-              <span className="text-muted-foreground">Target Profit</span>
-              <span className="font-mono">{targetPct}%</span>
-            </div>
-            <Slider value={[targetPct]} min={1} max={100} step={1} onValueChange={([value]) => setTargetPct(value)} />
-          </div>
-          <div className="space-y-3">
-            <div className="flex justify-between text-sm">
-              <span className="text-muted-foreground">Max Loss</span>
-              <span className="font-mono">{lossPct}%</span>
-            </div>
-            <Slider value={[lossPct]} min={1} max={50} step={1} onValueChange={([value]) => setLossPct(value)} />
-          </div>
-          <Button type="button" onClick={onAnalyze} disabled={loading}>
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCcw className="h-4 w-4" />}
-            Analyze With Defaults
+  return (
+    <div className="max-w-lg px-4 py-6 sm:px-6">
+      <h1 className="text-xl font-semibold">Settings</h1>
+      <form
+        className="mt-5"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSave(draft.trim());
+        }}
+      >
+        <label className="block text-sm">
+          Your name
+          <Input value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={48} autoComplete="given-name" className="mt-1.5 h-11 md:h-9" />
+        </label>
+        <div className="mt-3 flex items-center gap-3">
+          <Button type="submit" className="h-11 px-4 md:h-9" disabled={saved}>
+            Save name
           </Button>
-        </CardContent>
-      </Card>
-
-      <div className="space-y-5">
-        <Card>
-          <CardHeader>
-            <CardTitle>Saved Features</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4 text-sm">
-            <div className="rounded-lg border border-cyan-400/20 bg-cyan-400/5 p-4">
-              <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-cyan-300/40 bg-cyan-400 font-semibold text-black">
-                  {initialsForName(displayName || draftName)}
-                </div>
-                <div className="min-w-0">
-                  <p className="truncate font-medium">{displayName || "Name not set"}</p>
-                  <p className="text-muted-foreground">Profile is saved in this browser only.</p>
-                </div>
-              </div>
-            </div>
-            <SavedFeature label="Watchlist" value={watchlist.length ? watchlist.join(", ") : "No saved symbols"} />
-            <SavedFeature label="Recent Analysis" value={recent.length ? recent.join(", ") : "No recent symbols"} />
-            <SavedFeature label="Default Capital" value={currency(capital)} />
-            <SavedFeature label="Risk Defaults" value={`${targetPct}% target / ${lossPct}% max loss`} />
-            <SavedFeature label="Time Horizon" value={timeframe.toUpperCase()} />
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Deployment Notes</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4 text-sm leading-6 text-muted-foreground">
-            <div className="flex gap-3">
-              <Info className="mt-1 h-4 w-4 shrink-0 text-cyan-300" />
-              <p>Local development defaults to http://localhost:8000 when STOCKSAGE_API_URL is not set.</p>
-            </div>
-            <div className="flex gap-3">
-              <Terminal className="mt-1 h-4 w-4 shrink-0 text-amber-300" />
-              <p>Vercel can use the built-in free Yahoo fallback, or STOCKSAGE_API_URL can point to the FastAPI service for the full Python analysis.</p>
-            </div>
-            <div className="flex gap-3">
-              <Shield className="mt-1 h-4 w-4 shrink-0 text-emerald-300" />
-              <p>Display name, preferences, and watchlist are saved only in this browser.</p>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    </div>
-  );
-}
-
-function SavedFeature({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-md border border-border bg-zinc-950 p-3">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-1 break-words font-mono text-sm text-foreground">{value}</p>
-    </div>
-  );
-}
-
-function SmallStat({
-  label,
-  value,
-  positive,
-  negative,
-}: {
-  label: string;
-  value: string;
-  positive?: boolean;
-  negative?: boolean;
-}) {
-  return (
-    <div className="rounded-md border border-border bg-zinc-950 p-3">
-      <div className="text-xs text-muted-foreground">{label}</div>
-      <div className={cn("mt-1 truncate font-mono text-sm font-semibold capitalize", positive && "text-emerald-300", negative && "text-rose-300")}>
-        {value}
-      </div>
-    </div>
-  );
-}
-
-function ProgressBar({
-  value,
-  tone,
-  className,
-}: {
-  value: number;
-  tone: Tone | "neutral";
-  className?: string;
-}) {
-  return (
-    <div className={cn("h-2 overflow-hidden rounded-full bg-black/30", className)}>
-      <div
-        className={cn(
-          "h-full rounded-full",
-          tone === "positive" && "bg-emerald-400",
-          tone === "warning" && "bg-amber-400",
-          tone === "negative" && "bg-rose-400",
-          tone === "neutral" && "bg-cyan-400",
-        )}
-        style={{ width: `${Math.min(Math.max(value, 0), 100)}%` }}
-      />
-    </div>
-  );
-}
-
-function RsiSparkline({ points }: { points: ChartPoint[] }) {
-  const width = 420;
-  const height = 120;
-  const rsi = points.map((point) => point.rsi ?? 50);
-  const path = rsi
-    .map((value, index) => {
-      const x = (index / Math.max(rsi.length - 1, 1)) * width;
-      const y = 15 + ((100 - value) / 100) * 90;
-      return `${index === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`;
-    })
-    .join(" ");
-
-  return (
-    <div className="h-28 w-full">
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" role="img" aria-label="RSI trend">
-        <line x1="0" x2={width} y1="42" y2="42" stroke="#fb7185" strokeDasharray="4 5" opacity="0.5" />
-        <line x1="0" x2={width} y1="78" y2="78" stroke="#22c55e" strokeDasharray="4 5" opacity="0.5" />
-        <path d={path} fill="none" stroke="#f59e0b" strokeWidth="3" />
-      </svg>
+          <span role="status" className="text-sm text-muted-foreground">
+            {saved && displayName ? "Saved" : null}
+          </span>
+        </div>
+      </form>
+      <p className="mt-8 text-sm leading-6 text-muted-foreground">
+        Your name, watchlist and trade plan are saved in this browser only. Plan changes save as you make them.
+      </p>
     </div>
   );
 }

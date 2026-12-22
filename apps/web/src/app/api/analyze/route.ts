@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { AnalyzeRequest, ChartPoint, ForecastPoint, StockSageAnalysis } from "@/lib/stocksage-types";
+import type { AnalyzeRequest, ChartPoint, StockSageAnalysis } from "@/lib/stocksage-types";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -7,19 +7,6 @@ export const dynamic = "force-dynamic";
 
 const TIMEFRAMES = new Set(["1w", "1m", "3m", "6m"]);
 const LOCAL_API_URL = "http://localhost:8000";
-const HORIZON_DAYS = {
-  "1w": 5,
-  "1m": 21,
-  "3m": 63,
-  "6m": 126,
-} as const;
-const HORIZON_LABELS = {
-  "1w": "1 Week",
-  "1m": "1 Month",
-  "3m": "3 Months",
-  "6m": "6 Months",
-} as const;
-
 function getApiConnection() {
   const configured = process.env.STOCKSAGE_API_URL?.trim().replace(/\/$/, "");
 
@@ -35,6 +22,24 @@ function getApiConnection() {
   return null;
 }
 
+class TickerNotFoundError extends Error {}
+
+async function yahooFallbackResponse(body: AnalyzeRequest) {
+  try {
+    return NextResponse.json(await analyzeWithYahooFree(body), {
+      headers: {
+        "Cache-Control": "no-store",
+        "X-StockSage-Data-Source": "yahoo-free-fallback",
+      },
+    });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Yahoo Finance could not be reached." },
+      { status: error instanceof TickerNotFoundError ? 404 : 503 },
+    );
+  }
+}
+
 export async function POST(request: NextRequest) {
   const connection = getApiConnection();
 
@@ -43,6 +48,7 @@ export async function POST(request: NextRequest) {
   if (
     !body ||
     typeof body.ticker !== "string" ||
+    !body.ticker.trim() ||
     !TIMEFRAMES.has(body.timeframe) ||
     typeof body.capital !== "number" ||
     typeof body.targetPct !== "number" ||
@@ -54,28 +60,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (!(body.capital >= 1)) {
+    return NextResponse.json({ error: "Enter an amount of at least $1." }, { status: 400 });
+  }
+
   if (!connection) {
-    try {
-      const fallback = await analyzeWithYahooFree(body as AnalyzeRequest);
-      return NextResponse.json(fallback, {
-        headers: {
-          "Cache-Control": "no-store",
-          "X-StockSage-Data-Source": "yahoo-free-fallback",
-        },
-      });
-    } catch (error) {
-      return NextResponse.json(
-        {
-          error:
-            error instanceof Error
-              ? error.message
-              : "Free Yahoo Finance fallback could not fetch this ticker.",
-          setup:
-            "For model-backed analysis, deploy services/api on Render and set STOCKSAGE_API_URL in Vercel.",
-        },
-        { status: 503 },
-      );
-    }
+    return yahooFallbackResponse(body as AnalyzeRequest);
   }
 
   const apiUrl = connection.url;
@@ -89,27 +79,7 @@ export async function POST(request: NextRequest) {
     });
   } catch {
     if (connection.isDefaultLocal) {
-      try {
-        const fallback = await analyzeWithYahooFree(body as AnalyzeRequest);
-        return NextResponse.json(fallback, {
-          headers: {
-            "Cache-Control": "no-store",
-            "X-StockSage-Data-Source": "yahoo-free-fallback",
-          },
-        });
-      } catch (fallbackError) {
-        return NextResponse.json(
-          {
-            error:
-              fallbackError instanceof Error
-                ? fallbackError.message
-                : "Free Yahoo Finance fallback could not fetch this ticker.",
-            setup:
-              "Start FastAPI locally for full model-backed yfinance analysis: cd services/api && uvicorn app.main:app --reload --port 8000",
-          },
-          { status: 503 },
-        );
-      }
+      return yahooFallbackResponse(body as AnalyzeRequest);
     }
 
     return NextResponse.json(
@@ -128,16 +98,10 @@ export async function POST(request: NextRequest) {
 
   if (!upstream.ok) {
     if (connection.isDefaultLocal) {
-      try {
-        const fallback = await analyzeWithYahooFree(body as AnalyzeRequest);
-        return NextResponse.json(fallback, {
-          headers: {
-            "Cache-Control": "no-store",
-            "X-StockSage-Data-Source": "yahoo-free-fallback",
-          },
-        });
-      } catch {
-        // Keep the upstream FastAPI error if both local API and free fallback fail.
+      const fallback = await yahooFallbackResponse(body as AnalyzeRequest);
+      // Keep the FastAPI error if both sources fail, unless the ticker does not exist.
+      if (fallback.ok || fallback.status === 404) {
+        return fallback;
       }
     }
 
@@ -153,7 +117,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  return NextResponse.json(payload, {
+  if (!payload?.signal) {
+    return NextResponse.json({ error: "StockSage API returned an unexpected response." }, { status: 502 });
+  }
+
+  const analysis: StockSageAnalysis = { ...payload, signal: { ...payload.signal, method: "model" } };
+  return NextResponse.json(analysis, {
     headers: {
       "Cache-Control": "no-store",
     },
@@ -303,6 +272,21 @@ function compactMarketCap(value: number | null) {
   return `$${value.toLocaleString("en-US")}`;
 }
 
+async function fetchYahooChart(url: string, ticker: string): Promise<YahooChartResponse> {
+  const response = await fetch(url, {
+    headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 StockSage/1.0" },
+    cache: "no-store",
+  }).catch(() => null);
+
+  if (response?.status === 404) {
+    throw new TickerNotFoundError(`Yahoo Finance has no stock with the ticker ${ticker}.`);
+  }
+  if (!response?.ok) {
+    throw new Error("Yahoo Finance is not responding right now.");
+  }
+  return (await response.json()) as YahooChartResponse;
+}
+
 async function fetchYahooJson<T>(url: string): Promise<T | null> {
   try {
     const response = await fetch(url, {
@@ -337,15 +321,11 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
   )}&quotesCount=0&newsCount=8`;
 
   const [chartPayload, quotePayload, summaryPayload, searchPayload] = await Promise.all([
-    fetchYahooJson<YahooChartResponse>(chartUrl),
+    fetchYahooChart(chartUrl, ticker),
     fetchYahooJson<YahooQuoteResponse>(quoteUrl),
     fetchYahooJson<YahooSummaryResponse>(summaryUrl),
     fetchYahooJson<YahooSearchResponse>(searchUrl),
   ]);
-
-  if (!chartPayload) {
-    throw new Error(`Yahoo Finance did not return chart data for ${ticker}.`);
-  }
 
   const result = chartPayload.chart?.result?.[0];
   const quote = result?.indicators?.quote?.[0];
@@ -405,8 +385,8 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
   const summaryDetail = yahooSummary?.summaryDetail;
   const defaultStats = yahooSummary?.defaultKeyStatistics;
   const financialData = yahooSummary?.financialData;
-  const previousClose =
-    result.meta?.previousClose || result.meta?.chartPreviousClose || rawRows[rawRows.length - 2]?.close || latest.close;
+  // Not meta.chartPreviousClose: with range=1y that is the close from a year ago.
+  const previousClose = rawRows[rawRows.length - 2].close;
   const change = latest.close - previousClose;
   const changePct = previousClose ? (change / previousClose) * 100 : 0;
   const latestRsi = chart[chart.length - 1].rsi || 50;
@@ -422,39 +402,15 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
     (latest.close > latestMa50 ? 0.18 : -0.14) +
     (latestRsi > 55 ? 0.08 : latestRsi < 45 ? -0.08 : 0);
   const probability = Math.min(0.88, Math.max(0.12, 0.52 + momentumScore));
-  const trend = probability >= 0.5 ? "bullish" : "bearish";
+  const trend = probability > 0.5 ? "bullish" : "bearish";
   const confidence = trend === "bullish" ? probability : 1 - probability;
   const potentialProfit = request.capital * (request.targetPct / 100);
   const potentialLoss = request.capital * (request.lossPct / 100);
   const riskReward = potentialLoss > 0 ? potentialProfit / potentialLoss : 0;
   const recommendation =
-    riskReward >= 2 && probability > 0.58
-      ? "Strong Buy"
-      : riskReward >= 1.5 && probability > 0.5
-        ? "Hold / Caution"
-        : "Avoid / Sell";
+    probability > 0.58 ? "Strong Buy" : probability > 0.5 ? "Hold / Caution" : "Avoid / Sell";
   const tone = recommendation === "Strong Buy" ? "positive" : recommendation === "Hold / Caution" ? "warning" : "negative";
 
-  const horizonDays = HORIZON_DAYS[request.timeframe];
-  const recentDrift = average(returns.slice(-20));
-  const boundedDailyDrift = Math.min(0.012, Math.max(-0.012, recentDrift || changePct / 100 / 21));
-  const expectedReturnPct = (Math.exp(boundedDailyDrift * horizonDays) - 1) * 100;
-  const forecastPrice = latest.close * (1 + expectedReturnPct / 100);
-  const intervalPct = Math.max(0.025, (volatility / 100) * Math.sqrt(horizonDays / 252) * 1.28);
-  const forecastPath: ForecastPoint[] = Array.from({ length: horizonDays }, (_, index) => {
-    const step = (index + 1) / horizonDays;
-    const date = new Date(`${latest.date}T00:00:00.000Z`);
-    date.setDate(date.getDate() + index + 1);
-    const price = latest.close + (forecastPrice - latest.close) * step;
-    const localInterval = intervalPct * step;
-    return {
-      date: date.toISOString().slice(0, 10),
-      price,
-      lower: price * (1 - localInterval),
-      upper: price * (1 + localInterval),
-    };
-  });
-  const lastForecast = forecastPath[forecastPath.length - 1];
   const companyName = yahooQuote?.longName || result.meta?.longName || yahooQuote?.shortName || result.meta?.shortName || ticker;
   const marketCap = summaryDetail?.marketCap?.raw ?? yahooQuote?.marketCap ?? null;
   const news =
@@ -466,7 +422,7 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
         publisher: item.publisher || "Yahoo Finance",
         url: item.link || `https://finance.yahoo.com/quote/${encodeURIComponent(ticker)}`,
         imageUrl: item.thumbnail?.resolutions?.find((image) => image.url)?.url || null,
-        publishedAt: item.providerPublishTime || new Date().toISOString(),
+        publishedAt: item.providerPublishTime || null,
       })) || [];
 
   return {
@@ -479,6 +435,7 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
       changePct,
     },
     signal: {
+      method: "rules",
       trend,
       confidence,
       probability,
@@ -497,26 +454,15 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
       potentialLoss,
       maTrend: latest.close > latestMa50 ? "bullish" : "bearish",
     },
-    forecast: {
-      horizonDays,
-      label: HORIZON_LABELS[request.timeframe],
-      price: forecastPrice,
-      lower: lastForecast.lower,
-      upper: lastForecast.upper,
-      expectedReturnPct,
-      validationMape: Math.max(3, Math.min(18, (volatility || 20) / 5)),
-      path: forecastPath,
-    },
+    forecast: null,
     chart,
     profile: {
       name: companyName,
       ticker,
-      sector: assetProfile?.sector || yahooQuote?.quoteType || "Live Yahoo Finance",
-      industry: assetProfile?.industry || yahooQuote?.fullExchangeName || yahooQuote?.exchange || result.meta?.exchangeName || "Market data",
-      summary:
-        assetProfile?.longBusinessSummary ||
-        `${companyName} live quote, chart, fundamentals, and related headlines are fetched from Yahoo Finance free endpoints. Deploy the Python FastAPI service for the full model-backed yfinance pipeline.`,
-      website: assetProfile?.website || `https://finance.yahoo.com/quote/${encodeURIComponent(ticker)}`,
+      sector: assetProfile?.sector || "Unknown",
+      industry: assetProfile?.industry || "Unknown",
+      summary: assetProfile?.longBusinessSummary || "No company overview available.",
+      website: assetProfile?.website || null,
       marketCap,
       marketCapLabel: compactMarketCap(marketCap),
       trailingPe: summaryDetail?.trailingPE?.raw ?? yahooQuote?.trailingPE ?? null,
@@ -531,19 +477,7 @@ async function analyzeWithYahooFree(request: AnalyzeRequest): Promise<StockSageA
       fiftyTwoWeekLow: yahooQuote?.fiftyTwoWeekLow ?? Math.min(...rawRows.map((row) => row.low)),
       averageVolume: yahooQuote?.averageDailyVolume3Month ?? Math.round(avgVolume),
     },
-    news:
-      news.length > 0
-        ? news
-        : [
-            {
-              title: `${ticker} live market data refreshed from Yahoo Finance`,
-              publisher: "StockSage Free Data",
-              url: `https://finance.yahoo.com/quote/${encodeURIComponent(ticker)}`,
-              imageUrl: null,
-              publishedAt: new Date().toISOString(),
-            },
-          ],
-    disclaimer:
-      "Live fallback uses free Yahoo Finance chart data for research only; deploy the FastAPI yfinance service for full model-backed analysis.",
+    news,
+    disclaimer: "For educational and research purposes only; not financial advice.",
   };
 }

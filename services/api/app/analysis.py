@@ -210,6 +210,15 @@ def _build_profile(info: dict[str, Any], ticker: str) -> dict[str, Any]:
     }
 
 
+def recommend(probability: float) -> tuple[str, str]:
+    """Signal from the model only. The user's target and stop must not change it."""
+    if probability > 0.6:
+        return "Strong Buy", "positive"
+    if probability > 0.5:
+        return "Hold / Caution", "warning"
+    return "Avoid / Sell", "negative"
+
+
 def analyze_stock(
     request: AnalyzeRequest,
     provider: MarketDataProvider,
@@ -257,15 +266,7 @@ def analyze_stock(
 
     trend = "bullish" if probability > 0.5 else "bearish"
     confidence = probability if trend == "bullish" else 1 - probability
-    if risk_reward >= 2 and probability > 0.6:
-        recommendation = "Strong Buy"
-        recommendation_tone = "positive"
-    elif risk_reward >= 1.5 and probability > 0.5:
-        recommendation = "Hold / Caution"
-        recommendation_tone = "warning"
-    else:
-        recommendation = "Avoid / Sell"
-        recommendation_tone = "negative"
+    recommendation, recommendation_tone = recommend(probability)
 
     current_rsi = float(df_feat["RSI"].iloc[-1])
     current_ma50 = float(df_feat["MA50"].iloc[-1])

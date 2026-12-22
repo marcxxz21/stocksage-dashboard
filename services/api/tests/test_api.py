@@ -150,6 +150,24 @@ def test_forecast_horizons(fake_provider, timeframe, days):
     assert response.json()["forecast"]["horizonDays"] == days
 
 
+@pytest.mark.parametrize(("target_pct", "loss_pct"), [(15, 5), (5, 20)])
+def test_recommendation_ignores_user_risk_settings(fake_provider, target_pct, loss_pct):
+    client = TestClient(create_app(provider=fake_provider))
+    response = client.post(
+        "/analyze",
+        json={
+            "ticker": "NVDA",
+            "capital": 1000,
+            "targetPct": target_pct,
+            "lossPct": loss_pct,
+            "timeframe": "1m",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["signal"]["recommendation"] == "Strong Buy"
+
+
 def test_invalid_ticker_returns_400(fake_provider):
     fake_provider.frame = pd.DataFrame()
     client = TestClient(create_app(provider=fake_provider))
